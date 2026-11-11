@@ -72,6 +72,10 @@ Assembly parameters:
                               reckless: positions with contradicting base counts are resolved by majority rule (ties are masked).
                               strict: positions with contradicting base counts are resolved by a 90% majority rule (failing positions are masked).
   -c  [INT]                   Minimum number of bases covering a position in the consensus (default: 1)
+  --call-from [STR]           counts: call each position from the base counts (default).
+                              posterior: call the most probable state if its posterior (all reads combined, flat prior)
+                              passes the --mode threshold (normal 0.65, strict 0.9, reckless unique maximum), else N.
+                              The posterior assumes one true base per position and is overconfident at mixed sites.
   -mL [INT]                   Minimum overlap length between reads and in the final contig merge (default: 10)
   -mS [INT]                   Minimum overlap score between reads and between contigs (default: 15)
   -uR [true|false]            Unknown reference: no N bridges over uncovered bases / unknown node IDs; contigs separated by a single N (default: false)
@@ -83,7 +87,10 @@ Damage options:
   --deam3p [.prof]            3p deamination profile (default: no damage)
 
 Outputs (PREFIX = -o):
-  PREFIXContig.fa.gz, PREFIXConsensus.fa.gz, PREFIXCountMatrix.tsv, PREFIXProbabilityMatrix.tsv
+  PREFIXContig.fa.gz           Assembled contigs
+  PREFIXConsensus.fa.gz        Consensus on the -p reference path (deletion columns removed)
+  PREFIXCountMatrix.tsv        Base counts (A,C,G,T,-) per consensus position
+  PREFIXProbabilityMatrix.tsv  Posterior of A,C,G,T,- per consensus position from all covering reads (NA = no data)
 ```
 
 # Support:

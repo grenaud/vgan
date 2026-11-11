@@ -90,6 +90,10 @@ string assembly::usage() const {
         "                              strict: positions with contradicting base counts will be resolved by a 90% majority rule (failing positions will be masked).\n"+
 		"\n"+
 		"  -c  [INT]                   Minimum number of bases covering a position in the consensus genome (default: 1).\n"+
+        "  --call-from [STR]           counts: call each position from the base counts (default).\n"+
+        "                              posterior: call the most probable state if its posterior (all reads combined, flat prior)\n"+
+        "                              passes the --mode threshold (normal 0.65, strict 0.9, reckless unique maximum), else N.\n"+
+        "                              The posterior assumes one true base per position and is overconfident at mixed sites.\n"+
         "  -mL [INT]                   Minimum overlap length between reads and in the final contig merge (default: 10)\n"+
         "  -mS [INT]                   Minimum overlap score between reads and between contigs (default: 15)\n"+
         "  -uR [true|false]            Unknown reference sequence: no N bridges over uncovered bases/ unknown node IDs; contigs are separated by a single N (default: false; '-uR' alone means true)\n"+
@@ -104,7 +108,7 @@ string assembly::usage() const {
         "  PREFIXContig.fa.gz          Assembled contigs\n"+
         "  PREFIXConsensus.fa.gz       Consensus on the -p reference path (80 columns per line; deletion columns removed)\n"+
         "  PREFIXCountMatrix.tsv       Base counts (A,C,G,T,-) per consensus position\n"+
-        "  PREFIXProbabilityMatrix.tsv Per-position base probabilities per consensus position\n"+
+        "  PREFIXProbabilityMatrix.tsv Posterior of A,C,G,T,- per consensus position from all covering reads (NA = no data)\n"+
 
         
         "\n"+
@@ -773,38 +777,52 @@ std::vector<int> assembly::sortOverlapsByScore(int vertex, const GraphAss& graph
     return sortedNeighbors;
 }
 
+// ---- Per-position log-likelihood matrix ("scoring matrix") ----
+// Each position holds, for the five states A,C,G,T,'-', the SUM over all reads covering it of
+// log P(read base | true state) (probReadPostDamage, clamped at 1e-12). An empty map = no read data.
+// The posterior (flat prior) is the softmax of these sums.
+static const char kLogStates[5] = {'A', 'C', 'G', 'T', '-'};
+
+std::unordered_map<char, double> assembly::readLogTerms(const std::array<double, 5>& p) {
+    std::unordered_map<char, double> m;
+    for (int b = 0; b < 5; ++b) {
+        const double v = std::isfinite(p[b]) ? std::max(p[b], 1e-12) : 1e-12;
+        m[kLogStates[b]] = std::log(v);
+    }
+    return m;
+}
+
+void assembly::addLogTerms(std::unordered_map<char, double>& dst, const std::unordered_map<char, double>& src) {
+    if (src.empty()) return; // no data to add
+    for (char b : kLogStates) {
+        auto it = src.find(b);
+        dst[b] += (it == src.end()) ? 0.0 : it->second; // operator[] starts a new entry at 0
+    }
+}
+
+bool assembly::logTermsPosterior(const std::unordered_map<char, double>& logTerms, std::array<double, 5>& post) {
+    if (logTerms.empty()) return false;
+    double mx = -std::numeric_limits<double>::infinity();
+    std::array<double, 5> v{};
+    for (int b = 0; b < 5; ++b) {
+        auto it = logTerms.find(kLogStates[b]);
+        v[b] = (it == logTerms.end()) ? 0.0 : it->second;
+        mx = std::max(mx, v[b]);
+    }
+    double sum = 0.0;
+    for (int b = 0; b < 5; ++b) { post[b] = std::exp(v[b] - mx); sum += post[b]; }
+    for (int b = 0; b < 5; ++b) post[b] /= sum;
+    return true;
+}
+
 std::vector<std::unordered_map<char, double>> assembly::createScoringMatrix(
     const std::string& contig,
     const std::vector<std::array<double, 5>>& probReadPostDamage
 ) {
     std::vector<std::unordered_map<char, double>> scoringMatrix(contig.size());
-
-    for (size_t i = 0; i < contig.size(); ++i) {
-        scoringMatrix[i]['A'] = std::log(probReadPostDamage[i][0]);
-        scoringMatrix[i]['C'] = std::log(probReadPostDamage[i][1]);
-        scoringMatrix[i]['G'] = std::log(probReadPostDamage[i][2]);
-        scoringMatrix[i]['T'] = std::log(probReadPostDamage[i][3]);
-        scoringMatrix[i]['-'] = log(probReadPostDamage[i][4]);
+    for (size_t i = 0; i < contig.size() && i < probReadPostDamage.size(); ++i) {
+        scoringMatrix[i] = readLogTerms(probReadPostDamage[i]);
     }
-
-    // Check for invalid values in the scoring matrix
-    for (const auto& map : scoringMatrix) {
-        for (const auto& [base, score] : map) {
-            if (std::isinf(score) || std::isnan(score)) {
-                std::cerr << "Error: Invalid value in scoring matrix during creation: " << score << "\n";
-            }
-        }
-    }
-#ifdef DEBUGDAM
-    // Print the initial scoring matrix with the bases from the contig
-    std::cerr << "Initial scoring matrix with bases from the contig:" << std::endl;
-    for (size_t i = 0; i < contig.size(); ++i) {
-        std::cerr << "Position " << i << " (" << contig[i] << "): A=" << std::exp(scoringMatrix[i]['A'])
-                  << ", C=" << std::exp(scoringMatrix[i]['C'])
-                  << ", G=" << std::exp(scoringMatrix[i]['G'])
-                  << ", T=" << std::exp(scoringMatrix[i]['T']) << std::endl;
-    }
-#endif
     return scoringMatrix;
 }
 
@@ -833,115 +851,18 @@ std::vector<std::unordered_map<char, int>> assembly::createCountMatrix(const std
 }
 
 
-void assembly::updateScoringMatrix(
+// Adds every base of one read (all of its columns, overlap included) at matrix positions startIdx.., growing the
+// matrix if needed. (Accumulates; it used to overwrite and see only the new part.)
+void assembly::addReadToScoringMatrix(
     std::vector<std::unordered_map<char, double>>& scoringMatrix,
-    const std::string& contig,
-    const std::string& newSeq,
     size_t startIdx,
     const std::vector<std::array<double, 5>>& probReadPostDamage
 ) {
-    size_t originalSize = scoringMatrix.size();
-    //std::cerr << "original Size: " << originalSize << std::endl;
-
-    // Ensure the scoring matrix can accommodate the extended contig
-    if (scoringMatrix.size() < contig.size()) {
-        scoringMatrix.resize(contig.size());
-        for (size_t i = originalSize; i < contig.size(); ++i) {
-            scoringMatrix[i]['A'] = 0.0;
-            scoringMatrix[i]['C'] = 0.0;
-            scoringMatrix[i]['G'] = 0.0;
-            scoringMatrix[i]['T'] = 0.0;
-            scoringMatrix[i]['-'] = 0.0;
-        }
+    if (scoringMatrix.size() < startIdx + probReadPostDamage.size()) {
+        scoringMatrix.resize(startIdx + probReadPostDamage.size());
     }
-#ifdef DEBUGDAM
-    // Print the initial scoring matrix with the bases
-    std::cerr << "Initial scoring matrix with bases from the contig:" << std::endl;
-    for (size_t i = 0; i < contig.size(); ++i) {
-        std::cerr << "Position " << i << " (" << contig[i] << "): A=" << std::exp(scoringMatrix[i]['A'])
-                  << ", C=" << std::exp(scoringMatrix[i]['C'])
-                  << ", G=" << std::exp(scoringMatrix[i]['G'])
-                  << ", T=" << std::exp(scoringMatrix[i]['T']) << std::endl;
-    }
-#endif
-    // Update the scoring matrix with the new sequence and log probabilities
-    for (size_t i = 0; i < newSeq.size(); ++i) {
-        size_t matrixIndex = startIdx + i;
-#ifdef DEBUGDAM
-        std::cerr << "startIdx: " << startIdx << ", matrixIndex: " << matrixIndex << std::endl;
-        std::cerr << "contig: " << contig << ", size: " << contig.size() << std::endl;
-        std::cerr << "newSeq: " << newSeq << ", size: " << newSeq.size() << std::endl;
-        std::cerr << "i: " << i << std::endl;
-        std::cerr << "start2 (startIdx - newSeq.size()): " << probReadPostDamage.size() - newSeq.size() << std::endl;
-#endif
-        int start2 = probReadPostDamage.size() - newSeq.size();
-
-        // Ensure matrixIndex is within the bounds of scoringMatrix
-        if (matrixIndex >= scoringMatrix.size()) {
-            std::cerr << "Warning: matrixIndex " << matrixIndex << " is out of bounds for scoringMatrix with size " << scoringMatrix.size() << std::endl;
-            continue;
-        }
-
-        // Assuming probReadPostDamage is aligned with newSeq and has the same length
-        if (start2 < 0 || static_cast<size_t>(start2) + i >= probReadPostDamage.size()) {
-            continue; // newSeq is not the tail of this read: nothing valid to copy
-        }
-        const std::array<double, 5>& probabilities = probReadPostDamage[start2 + i];
-
-#ifdef DEBUGDAM
-        std::cerr << "Updating index " << matrixIndex << " with new base " << newSeq[i] << " and probabilities ";
-        for (double p : probabilities) {
-            std::cerr << p << " ";
-        }
-        std::cerr << std::endl;
-
-        // Debug: print current values before updating
-        std::cerr << "Current values at index " << matrixIndex << ": A=" << std::exp(scoringMatrix[matrixIndex]['A']) 
-                  << ", C=" << std::exp(scoringMatrix[matrixIndex]['C'])
-                  << ", G=" << std::exp(scoringMatrix[matrixIndex]['G'])
-                  << ", T=" << std::exp(scoringMatrix[matrixIndex]['T']) << std::endl;
-
-        // Debug: print values to be added
-        std::cerr << "Log probabilities to be added at index " << start2 + i << ": A=" << std::log(probabilities[0])
-                  << ", C=" << std::log(probabilities[1])
-                  << ", G=" << std::log(probabilities[2])
-                  << ", T=" << std::log(probabilities[3]) << std::endl;
-#endif
-        // Update the scoring matrix for all bases by adding log probabilities
-        scoringMatrix[matrixIndex]['A'] = std::log(probabilities[0]);
-        scoringMatrix[matrixIndex]['C'] = std::log(probabilities[1]);
-        scoringMatrix[matrixIndex]['G'] = std::log(probabilities[2]);
-        scoringMatrix[matrixIndex]['T'] = std::log(probabilities[3]);
-        scoringMatrix[matrixIndex]['-'] = log(probabilities[4]);
-
-#ifdef DEBUGDAM
-        // Debug: print updated values
-        std::cerr << "Updated values at index " << matrixIndex << ": A=" << std::exp(scoringMatrix[matrixIndex]['A'])
-                  << ", C=" << std::exp(scoringMatrix[matrixIndex]['C'])
-                  << ", G=" << std::exp(scoringMatrix[matrixIndex]['G'])
-                  << ", T=" << std::exp(scoringMatrix[matrixIndex]['T']) << std::endl;
-
-        // Debug: check sum of probabilities
-        double sumProbabilities = std::exp(scoringMatrix[matrixIndex]['A']) + 
-                                  std::exp(scoringMatrix[matrixIndex]['C']) + 
-                                  std::exp(scoringMatrix[matrixIndex]['G']) + 
-                                  std::exp(scoringMatrix[matrixIndex]['T']);
-        std::cerr << "Sum of probabilities at index " << matrixIndex << ": " << sumProbabilities << std::endl;
-
-        if (std::abs(sumProbabilities - 1.0) > 1e-6) {
-            std::cerr << "Warning: Sum of probabilities is not 1 at index in updating function " << matrixIndex << ". Sum: " << sumProbabilities << "\n";
-        }
-#endif
-    }
-
-    // Check for invalid values in the updated scoring matrix
-    for (const auto& map : scoringMatrix) {
-        for (const auto& [base, score] : map) {
-            if (std::isinf(score) || std::isnan(score)) {
-                std::cerr << "Error: Invalid value in scoring matrix during extension: " << score << "\n";
-                return; // Exit the function to indicate an error
-            }
-        }
+    for (size_t i = 0; i < probReadPostDamage.size(); ++i) {
+        addLogTerms(scoringMatrix[startIdx + i], readLogTerms(probReadPostDamage[i]));
     }
 }
 
@@ -1295,6 +1216,7 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 						std::string oldContig = contig;
 						
 						auto oldCountMatrix = countMatrix;
+						const auto oldScoringMatrix = scoringMatrix;
 						const std::vector<int> oldNodeIDs = nodeIDs; // keep the old contig's node IDs (they used to be dropped)
 						 // Replace contig with the read since contig is a subset of the read
                         contig = reads[neighbor].sequence;
@@ -1313,6 +1235,10 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 
 						if (offset != std::string::npos) {
 					        // Add old contig support to countMatrix at the right offset
+					        // ... and the old contig's summed log terms at the same shift
+					        for (size_t i = 0; i < oldContig.size() && i < oldScoringMatrix.size() && offset + i < scoringMatrix.size(); ++i) {
+					            addLogTerms(scoringMatrix[offset + i], oldScoringMatrix[i]);
+					        }
 					        for (size_t i = 0; i < oldContig.size(); ++i) {
 					            for (const auto& [base, count] : oldCountMatrix[i]) {
 					                countMatrix[offset + i][base] += count;
@@ -1352,6 +1278,9 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
                                 size_t contigIndex = alignmentPosition + i;
                                 if (contigIndex < contig.size()) {
                                     countMatrix[contigIndex][reads[neighbor].sequence[i]]++;
+                                    if (contigIndex < scoringMatrix.size() && i < reads[neighbor].probReadPostDamage.size()) {
+                                        addLogTerms(scoringMatrix[contigIndex], readLogTerms(reads[neighbor].probReadPostDamage[i]));
+                                    }
 #ifdef DEBUGMERGEALL
                                     std::cerr << "Updating countMatrix at contig position " << contigIndex
                                               << " with base " << reads[neighbor].sequence[i]
@@ -1485,11 +1414,11 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 					    const auto readCounts = createCountMatrix(readSeq2, reads[neighbor].countsRead);
 					    std::vector<std::unordered_map<char, double>> newScoring(updatedSequence.size());
 					    std::vector<std::unordered_map<char, int>> newCounts(updatedSequence.size());
-					    for (size_t k = 0; k < shift && k < readScores.size(); ++k) {
-					        newScoring[k] = readScores[k]; // read-only part
+					    for (size_t k = 0; k < readScores.size() && k < newScoring.size(); ++k) {
+					        newScoring[k] = readScores[k]; // the whole read
 					    }
 					    for (size_t k = 0; k < scoringMatrix.size() && shift + k < newScoring.size(); ++k) {
-					        newScoring[shift + k] = scoringMatrix[k]; // overlap + rest keep the contig's values (as the append path does)
+					        addLogTerms(newScoring[shift + k], scoringMatrix[k]); // + old contig (overlap = sum of both)
 					    }
 					    for (size_t k = 0; k < readCounts.size() && k < newCounts.size(); ++k) {
 					        newCounts[k] = readCounts[k];
@@ -1572,7 +1501,8 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 #endif
 
 				    // Update the scoring matrix with the new sequence part
-				    updateScoringMatrix(scoringMatrix, contig, newSeqPart, startIdx, reads[neighbor].probReadPostDamage);
+				    // the whole read (overlap + new part) starts at contig position startIdx - overlap
+				    addReadToScoringMatrix(scoringMatrix, startIdx - best_overlap.length, reads[neighbor].probReadPostDamage);
     
 				    updateCountMatrix(countMatrix, contig, newSeqPart, startIdx, reads[neighbor].countsRead, best_overlap.length, true);
 
@@ -1859,7 +1789,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
                 if(seq1[seq1Index] == '-' || seq2[seq2Index] == '-'){
                    
                    if((mergedCountMatrix[seq1Index][seq1[seq1Index]] + countMatrix2[seq2Index][seq1[seq1Index]]) < (mergedCountMatrix[seq1Index][seq2[seq2Index]] + countMatrix2[seq2Index][seq2[seq2Index]])){
-                        mergedScoringMatrix[seq1Index] = scoringMatrix2[seq2Index];
 						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 						}
@@ -1878,7 +1807,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 					
 
 			            // reckless mode, everything is handle based on majority rule - the default is seq1 we only need to change to seq2 when the count is higher.
-			            mergedScoringMatrix[seq1Index] = scoringMatrix2[seq2Index];
 						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 						}
@@ -1897,7 +1825,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
              
 		            } else if (countSeq2 / total >= 0.9) {
 		            
-		                mergedScoringMatrix[seq1Index] = scoringMatrix2[seq2Index];
 						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 						}
@@ -1910,7 +1837,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 						}
-		                mergedScoringMatrix[seq1Index] = {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}};
 		                mergedRySeq[seq1Index] = 'N';
 		      	    }
 
@@ -1926,7 +1852,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
              
 		            } else if (countSeq2 / total >= 0.65) {
 		            
-		                mergedScoringMatrix[seq1Index] = scoringMatrix2[seq2Index];
 						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 						}
@@ -1939,7 +1864,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 						}
-		                mergedScoringMatrix[seq1Index] = {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}};
 		                mergedRySeq[seq1Index] = 'N';
 		      	    }
 			    }    
@@ -1954,7 +1878,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 							
 			
 					            // reckless mode, everything is handle based on majority rule - the default is seq1 we only need to change to seq2 when the count is higher.
-					            mergedScoringMatrix[seq1Index] = scoringMatrix2[seq2Index];
 								for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 								    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 								}
@@ -1973,7 +1896,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						if (countSeq2 / total >= 0.9) {
 
 				                
-			        	    mergedScoringMatrix[seq1Index] = scoringMatrix2[seq2Index];
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 							}
@@ -1987,7 +1909,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 							}
-			                mergedScoringMatrix[seq1Index] = {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}};
 			                mergedRySeq[seq1Index] = 'N';
 			    	
 						}
@@ -1999,7 +1920,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						double total = countSeq1 + countSeq2;
 						if (countSeq2 / total >= 0.65) {
 
-				            mergedScoringMatrix[seq1Index] = scoringMatrix2[seq2Index];
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 							}
@@ -2014,7 +1934,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 							    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
 							}
 							
-				            mergedScoringMatrix[seq1Index] = {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}};
 				            mergedRySeq[seq1Index] = 'N';
 				        }
 				    }
@@ -2026,7 +1945,7 @@ int overlapLength, bool isOverlapAtEnd, string mode)
                 
         // The overlap columns hold evidence from BOTH contigs. The branches above only added contig 2's counts
         // when seq2 won or the column was masked; at matching columns and where seq1 won they were dropped.
-        // Recompute every overlap column as countMatrix1 + countMatrix2 (independent of the branch taken).
+        // Recompute every overlap column (counts and log-likelihood sums) as contig1 + contig2 (independent of the branch taken).
         for (int ov = 0; ov < overlapLength; ++ov) {
             const size_t idx1 = static_cast<size_t>(seq1Start + ov);
             const size_t idx2 = static_cast<size_t>(ov);
@@ -2035,6 +1954,11 @@ int overlapLength, bool isOverlapAtEnd, string mode)
             if (idx1 < countMatrix1.size()) for (const auto& [b, c] : countMatrix1[idx1]) summed[b] += c;
             if (idx2 < countMatrix2.size()) for (const auto& [b, c] : countMatrix2[idx2]) summed[b] += c;
             mergedCountMatrix[idx1] = summed;
+            // log-likelihood rows: element-wise sum of both contigs, whatever base won or was masked
+            std::unordered_map<char, double> logSum;
+            if (idx1 < scoringMatrix1.size()) addLogTerms(logSum, scoringMatrix1[idx1]);
+            if (idx2 < scoringMatrix2.size()) addLogTerms(logSum, scoringMatrix2[idx2]);
+            if (idx1 < mergedScoringMatrix.size()) mergedScoringMatrix[idx1] = logSum;
         }
 
         int rest = seq2.size() - overlapLength;
@@ -2144,7 +2068,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
                 if(seq1[seq1Index] == '-' || seq2[seq2Index] == '-'){
                    
                    if((mergedCountMatrix[seq2Index][seq2[seq2Index]] + countMatrix1[seq1Index][seq2[seq2Index]]) < (countMatrix1[seq1Index][seq1[seq1Index]] + mergedCountMatrix[seq2Index][seq1[seq1Index]])){
-                        mergedScoringMatrix[seq2Index] = scoringMatrix1[seq1Index];
 						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 						    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 						}
@@ -2168,7 +2091,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 				
 						
 		        			// reckless mode, everything is handle based on majority rule - the default is seq1 we only need to change to seq2 when the count is higher.
-		        			mergedScoringMatrix[seq2Index] = scoringMatrix1[seq1Index];
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 							}
@@ -2186,7 +2108,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						if (countSeq2 / total >= 0.9) {
               
 	            			if (verbose_) cerr << "switching " << countSeq2 / total << endl;
-	            			mergedScoringMatrix[seq2Index] = scoringMatrix1[seq1Index];
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 							}
@@ -2202,7 +2123,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 							}
 							
-	                        mergedScoringMatrix[seq2Index] = {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}};
 	                        mergedRySeq[seq2Index] = 'N';
 	        			}
 					}else{
@@ -2214,7 +2134,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						if (countSeq2 / total >= 0.65) {
               
 	            			if (verbose_) cerr << "switching " << countSeq2 / total << endl;
-	            			mergedScoringMatrix[seq2Index] = scoringMatrix1[seq1Index];
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 							}
@@ -2230,7 +2149,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 							}
 							
-	                        mergedScoringMatrix[seq2Index] = {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}};
 	                        mergedRySeq[seq2Index] = 'N';
 	        			}
 					}
@@ -2244,7 +2162,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 							
 						{
 		        			// reckless mode, everything is handle based on majority rule - the default is seq2 we only need to change to seq1 when the count is higher.
-		        			mergedScoringMatrix[seq2Index] = scoringMatrix1[seq1Index];
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 							}
@@ -2261,7 +2178,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						
 						double total = countSeq1 + countSeq2;
 						if (countSeq2 / total >= 0.9) {
-	            			mergedScoringMatrix[seq2Index] = scoringMatrix1[seq1Index];
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 							}
@@ -2276,7 +2192,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 							}
 							
-	                        mergedScoringMatrix[seq2Index] = {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}};
 	                        mergedRySeq[seq2Index] = 'N';
 	        			}
 					}else{
@@ -2286,7 +2201,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						double total = countSeq1 + countSeq2;
 						if (countSeq2 / total >= 0.65) {
 						
-	            			mergedScoringMatrix[seq2Index] = scoringMatrix1[seq1Index];
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 							}
@@ -2303,7 +2217,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 							}
 							
-	                        mergedScoringMatrix[seq2Index] = {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}};
 	                        mergedRySeq[seq2Index] = 'N';
 	        			}
 					}
@@ -2322,6 +2235,10 @@ int overlapLength, bool isOverlapAtEnd, string mode)
             if (idx2 < countMatrix2.size()) for (const auto& [b, c] : countMatrix2[idx2]) summed[b] += c;
             if (idx1 < countMatrix1.size()) for (const auto& [b, c] : countMatrix1[idx1]) summed[b] += c;
             mergedCountMatrix[idx2] = summed;
+            std::unordered_map<char, double> logSum;
+            if (idx2 < scoringMatrix2.size()) addLogTerms(logSum, scoringMatrix2[idx2]);
+            if (idx1 < scoringMatrix1.size()) addLogTerms(logSum, scoringMatrix1[idx1]);
+            if (idx2 < mergedScoringMatrix.size()) mergedScoringMatrix[idx2] = logSum;
         }
 
         int rest = seq1.size() - overlapLength;
@@ -2417,6 +2334,20 @@ char assembly::callBaseFromCounts(const std::unordered_map<char, int>& counts, c
     if (mode == "strict") return (freq >= 0.90) ? bestBase : 'N';
     if (mode == "reckless") return bestBase;           // unique plain majority
     return (freq >= 0.65) ? bestBase : 'N';            // normal (default)
+}
+
+char assembly::callBaseFromPosterior(const std::unordered_map<char, double>& logTerms, int readCount, const std::string& mode, int minCov) const {
+    std::array<double, 5> post{};
+    if (readCount <= 0 || readCount < minCov || !logTermsPosterior(logTerms, post)) return 'N';
+    int best = 0, nBest = 1;
+    for (int b = 1; b < 5; ++b) {
+        if (post[b] > post[best]) { best = b; nBest = 1; }
+        else if (post[b] == post[best]) { ++nBest; }
+    }
+    if (nBest != 1) return 'N';
+    if (mode == "strict") return (post[best] >= 0.90) ? kLogStates[best] : 'N';
+    if (mode == "reckless") return kLogStates[best];
+    return (post[best] >= 0.65) ? kLogStates[best] : 'N';
 }
 
 bool assembly::basesMatchWithDamage(char a, char b) {
@@ -3405,19 +3336,22 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 
 
 // Function to print the scoring matrix in probability space
+// Writes the per-position posterior (softmax of the summed read log-likelihoods, flat prior) in the row layout of
+// CountMatrix.tsv. Positions without read data (N padding) are written as NA.
 void assembly::printScoringMatrix(const std::vector<std::unordered_map<char, double>>& scoringMatrix, std::string &outfile, size_t startAt) {
     std::ofstream scoreMat;
     scoreMat.open(outfile);
+    scoreMat << "# Posterior P(true state | all reads covering the position), flat prior, states A,C,G,T,- (deletion); "
+                "one row per consensus position, same rows as CountMatrix.tsv; NA = no read data\n";
     size_t index = startAt;
     for (const auto& scoreMap : scoringMatrix) {
         scoreMat << "Position " << index + 1 << ":\t";
-        if (scoreMap.empty()) {
-            //scoreMat << "A=0\tC=0\tG=0\tT=0\t"; // Output zeros for Ns
-        } else {
-            for (char b : {'A', 'C', 'G', 'T', '-'}) { // fixed column order (unordered_map order is arbitrary)
-                auto it = scoreMap.find(b);
-                if (it != scoreMap.end()) scoreMat << b << "=" << std::exp(it->second) << "\t";
-            }
+        std::array<double, 5> post{};
+        const bool haveData = logTermsPosterior(scoreMap, post);
+        for (int b = 0; b < 5; ++b) {
+            scoreMat << kLogStates[b] << "=";
+            if (haveData) scoreMat << post[b]; else scoreMat << "NA";
+            scoreMat << "\t";
         }
         scoreMat << "\n";
         ++index;
@@ -3650,6 +3584,7 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
   bool minimeta = false;
   bool useRemaining = false;
   string mode = "normal";
+  bool callFromPosterior = false; // --call-from counts|posterior
   int covBase = 1;
 
     string deam5pfreqE;
@@ -3787,6 +3722,12 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     else if(opt == "-m" || opt == "--mode"){
         mode = needValue(i);
     }
+    else if(opt == "--call-from"){
+        const string v = needValue(i);
+        if (v == "posterior") callFromPosterior = true;
+        else if (v == "counts") callFromPosterior = false;
+        else throw runtime_error("[keelime] Invalid --call-from '" + v + "'; choose counts or posterior");
+    }
     else if(opt == "-uC" || opt == "--useContigs"){
         useRemaining = parseOptionalBool(i);
     }
@@ -3842,7 +3783,7 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     }else{
         cerr << "[keelime] Warning: No damage profiles provided. Assuming no ancient damage has occured." << endl;
     }
-    cerr << "[keelime] running in " << mode << " assembly mode." << endl;
+    cerr << "[keelime] running in " << mode << " assembly mode, calling from " << (callFromPosterior ? "posterior" : "counts") << "." << endl;
     Damage dmg;
     dmg.initDeamProbabilities(deam5pfreqE,deam3pfreqE);
 
@@ -4094,14 +4035,17 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
                         L = maxDamageLen;
                     }
                     const bool damageOK = (L < dmg.subDeamDiNuc.size() && pos < dmg.subDeamDiNuc[L].size());
-                    for (int bpd = 0; bpd < 4; ++bpd) {
-                        for (int bpo = 0; bpo < 4; ++bpo) {
-                            double pd = (bpo == bpd) ? 1.0 : 0.0; // no table entry: no damage
+                    // Likelihood of each TRUE base t: L[t] = sum_m P(damage t -> m) * P(observed | m), with
+                    // probBasePreDamage[m] = P(observed | m). (This used to be sum_m P(m) * P(damage m -> t), the
+                    // transpose: an observed C then supported T at C->T damage sites, an observed T never supported C.)
+                    for (int t = 0; t < 4; ++t) {
+                        for (int m = 0; m < 4; ++m) {
+                            double pd = (t == m) ? 1.0 : 0.0; // no table entry: no damage
                             if (damageOK) {
-                                pd = isRev ? dmg.subDeamDiNuc[L][pos].p[3 - bpo][3 - bpd]
-                                           : dmg.subDeamDiNuc[L][pos].p[bpo][bpd];
+                                pd = isRev ? dmg.subDeamDiNuc[L][pos].p[3 - t][3 - m]
+                                           : dmg.subDeamDiNuc[L][pos].p[t][m];
                             }
-                            probBasePostDamage[bpd] += probBasePreDamage[bpo] * pd;
+                            probBasePostDamage[t] += pd * probBasePreDamage[m];
                         }
                     }
 
@@ -4382,7 +4326,7 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
 
     std::vector<std::unordered_map<char, double>> finalScoringMatrix;  // one entry per fasta column
 	std::vector<std::unordered_map<char, int>> finalCountMatrix;        // one entry per fasta column
-    const std::unordered_map<char, double> padScores = {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}};
+    const std::unordered_map<char, double> padScores;  // empty = no read data (written as NA)
     const std::unordered_map<char, int> padCounts = {{'A', 0}, {'C', 0}, {'G', 0}, {'T', 0}, {'-', 0}};
     auto appendNs = [&](size_t count) {
         fasta.append(count, 'N');
@@ -4498,7 +4442,8 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     if (useRemaining) std::cerr << ", appended " << remainingAdded << " unplaced contig(s)";
     std::cerr << "\n";
 
-    // Final call of every column from its counts with the --mode rule and the -c threshold (callBaseFromCounts).
+    // Final call of every column with the --mode rule and the -c threshold, from the counts (callBaseFromCounts,
+    // default) or with --call-from posterior from the summed read log-likelihoods (callBaseFromPosterior).
     // The old pass replaced every base with the plain count majority, undoing normal/strict masking, broke ties
     // by hash order, filled zero-coverage columns with an arbitrary base when -c 0 and could emit '-'.
     // Columns whose call is '-' (the sample lacks this reference base) are dropped from the consensus and from
@@ -4510,21 +4455,30 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     size_t nMasked = 0, nDeleted = 0;
     for (size_t i = 0; i < fasta.size(); ++i) {
         const auto& cnt = (i < finalCountMatrix.size()) ? finalCountMatrix[i] : padCounts;
-        const char called = callBaseFromCounts(cnt, mode, covBase);
+        const auto& logTerms = (i < finalScoringMatrix.size()) ? finalScoringMatrix[i] : padScores;
+        char called;
+        if (callFromPosterior) {
+            int readCount = 0; // reads (incl. deletions) at this column, for -c
+            for (char b : {'A', 'C', 'G', 'T', '-'}) { auto it = cnt.find(b); if (it != cnt.end()) readCount += std::max(0, it->second); }
+            called = callBaseFromPosterior(logTerms, readCount, mode, covBase);
+        } else {
+            called = callBaseFromCounts(cnt, mode, covBase);
+        }
         if (verbose_ && called != fasta[i]) {
             std::cerr << "[keelime] column " << i << ": contig base '" << fasta[i] << "' -> '" << called << "'\n";
         }
         if (called == '-') { ++nDeleted; continue; }
         if (called == 'N') ++nMasked;
         consensus += called;
-        outScoring.push_back(i < finalScoringMatrix.size() ? finalScoringMatrix[i] : padScores);
+        outScoring.push_back(logTerms);
         outCounts.push_back(cnt);
     }
     std::cerr << "Consensus length " << consensus.size() << " (" << nMasked << " N, " << nDeleted << " deletion column(s) removed)\n";
 
     std::cerr << "... consensus sequence saved to " << outputfilename + "Consensus.fa.gz" << std::endl;
     std::string cons = outputfilename + "Consensus.fa";
-    const std::string consHeader = "keelime_consensus_" + dbprefixS + " sample=" + samplename + " path=" + pathName + " mode=" + mode;
+    const std::string consHeader = "keelime_consensus_" + dbprefixS + " sample=" + samplename + " path=" + pathName + " mode=" + mode
+                                   + " call_from=" + (callFromPosterior ? "posterior" : "counts");
     saveToFastaGz(consensus, cons, consHeader);
     std::string scores = outputfilename + "ProbabilityMatrix.tsv";
 	string counts = outputfilename + "CountMatrix.tsv";

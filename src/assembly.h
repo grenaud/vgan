@@ -163,11 +163,16 @@ private:
 	std::string merge_sequences(const std::string& a, const std::string& b, int overlap_length);
 
     std::vector<int> sortOverlapsByScore(int vertex, const GraphAss& graph, const std::map<std::pair<int, int>, OverlapResult>& overlap_map);
-    void updateScoringMatrix(std::vector<std::unordered_map<char, double>>& scoringMatrix,
-    const std::string& contig,
-    const std::string& newSeq,
+    void addReadToScoringMatrix(std::vector<std::unordered_map<char, double>>& scoringMatrix,
     size_t startIdx,
     const std::vector<std::array<double, 5>>& probReadPostDamage);
+    // Per-position log-likelihood sums over reads (states A,C,G,T,'-'); empty map = no data.
+    static std::unordered_map<char, double> readLogTerms(const std::array<double, 5>& p);
+    static void addLogTerms(std::unordered_map<char, double>& dst, const std::unordered_map<char, double>& src);
+    // Softmax of the summed log terms (flat prior), order A,C,G,T,'-'; false if there is no data.
+    static bool logTermsPosterior(const std::unordered_map<char, double>& logTerms, std::array<double, 5>& post);
+    // Same --mode rule as callBaseFromCounts, applied to posterior probabilities; minCov checked on readCount.
+    char callBaseFromPosterior(const std::unordered_map<char, double>& logTerms, int readCount, const std::string& mode, int minCov) const;
     void updateCountMatrix(std::vector<std::unordered_map<char, int>>& countMatrix,
                                  const std::string& contig,
                                  const std::string& newSeq,
