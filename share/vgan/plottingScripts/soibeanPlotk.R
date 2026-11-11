@@ -10,7 +10,7 @@ if (length(args) != 1) {
 prefix <- args[1]
 
 process_and_plot <- function(prefix) {
-  files <- list.files(pattern = paste0(prefix, "Result\\d+\\.mcmc$"))
+  files <- list.files(pattern = paste0(prefix, "Result\\d+_chain\\d+\\.mcmc$"))
 
   # Initialize an empty data frame to hold all the max values, k values, and sequence identifiers
   max_values_df <- data.frame(File = character(), MaxLogLikelihood = numeric(), K = integer(), Sequence = integer())
@@ -23,7 +23,7 @@ process_and_plot <- function(prefix) {
       max_value <- max(log_likelihoods, na.rm = TRUE)
       
       # Extract the k value and sequence number from the file name
-      matches <- regmatches(file_name, regexec("Result(\\d)(\\d)\\.mcmc", file_name))
+      matches <- regmatches(file_name, regexec("Result(\\d+)_chain(\\d+)\\.mcmc", file_name))
       k_num <- as.integer(matches[[1]][2])
       sequence_num <- as.integer(matches[[1]][3])
       

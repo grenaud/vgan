@@ -142,9 +142,15 @@ struct MergeResult {
 class assembly{
 
 private:
+    // --verbose: per-position / per-contig diagnostics on stderr (off by default)
+    bool verbose_ = false;
+    // Calls one consensus column from its base counts (A,C,G,T,'-'), applying the --mode rule from the usage text:
+    // reckless = unique majority, normal = >= 65%, strict = >= 90%; ties, failures and total < minCov give 'N'.
+    // May return '-' (deletion wins); callers decide what to do with it.
+    char callBaseFromCounts(const std::unordered_map<char, int>& counts, const std::string& mode, int minCov) const;
     void reindex_odgi_graph(bdsg::HashGraph& graph, GraphData& new_graph_data, int startNode, int endNode);
-    void writeContigsToFasta(const std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, pair<bool, int>>>& contigs, const std::string& filename);
-    void saveToFastaGz(const std::string& fasta, const std::string& filename);
+    void writeContigsToFasta(const std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, pair<bool, int>>>& contigs, const std::string& filename, const std::string& namePrefix);
+    void saveToFastaGz(const std::string& fasta, const std::string& filename, const std::string& header);
 	string reverse_complement(const std::string& dna);
 	bool basesMatch(char a, char b, double& mismatch_penalty);
     bool isRYMatch(char a, char b);

@@ -116,18 +116,36 @@ static vector<AlignmentInfo*>* analyse_GAM(
         detailtsv.open(outputname +"_MatchInfo.tsv");
         detailtsv << "Path name\tRead name\tNode sequence\tIndex on node\tNode Base\tRead Sequence\tIndex on read\n";
     }
-    // cutting path names string to be 100. 
+    // [FIX 8] Path names are no longer cut to 101 characters here. The cut names were compared with the FULL graph path names
+    // in nodepaths (probPaths below), so a path with a longer name never counted as supported by any read. All maps are now
+    // keyed by the full graph path name; soibean.cpp renames the keys to the tree's node names afterwards (the tree files
+    // may carry shortened names), see resolve_tree_path_names in soibean.cpp.
+    // OLD:     int maxLength = 101;
+    // OLD:     for (int g = 0; g<pathNames.size(); ++g){ if (pathNames[g].length() > maxLength){ pathNames[g].resize(maxLength); ... } }
     std::unordered_map<std::string, long double> results_map;
-    int maxLength = 101;
-    vector<string> pathNamesS;
-    for (int g = 0; g<pathNames.size(); ++g){
-        if (pathNames[g].length() > maxLength){
-            pathNames[g].resize(maxLength);
-            pathNamesS.push_back(pathNames[g]);
+    const vector<string> pathNamesS = pathNames;
 
-        }else{pathNamesS.push_back(pathNames[g]);}
+    // [FIX 9] The damage table subDeamDiNuc[L][pos] only has rows for MINLENGTHFRAGMENT (15) <= L <= MAXLENGTHFRAGMENT (1000);
+    // shorter rows are empty and longer ones do not exist. Reads outside that range use the nearest existing row, with the
+    // position mapped so that its distance to the closer fragment end is kept (damage depends on that distance).
+    size_t minDamageRow = 0;
+    while (minDamageRow < subDeamDiNuc.size() && subDeamDiNuc[minDamageRow].empty()) {
+        ++minDamageRow;
     }
-    if (pathNames.size() != pathNamesS.size()){throw runtime_error("Path computation went wrong!");}
+    if (minDamageRow >= subDeamDiNuc.size()) {
+        throw std::runtime_error("analyse_GAM: the deamination table is empty.");
+    }
+    const size_t maxDamageRow = subDeamDiNuc.size() - 1;
+    auto damageCell = [&](int L, int pos) -> const diNucleotideProb& {
+        if (L >= (int)minDamageRow && L <= (int)maxDamageRow) {
+            return subDeamDiNuc[L][std::min(std::max(pos, 0), L - 1)];
+        }
+        const int row = (L < (int)minDamageRow) ? (int)minDamageRow : (int)maxDamageRow;
+        const int from5p = std::max(pos, 0);
+        const int from3p = std::max(L - 1 - pos, 0);
+        const int rowPos = (from5p <= from3p) ? std::min(from5p, row - 1) : std::max(row - 1 - from3p, 0);
+        return subDeamDiNuc[row][rowPos];
+    };
 
 
     // base -> index (A,C,G,T = 0..3; anything else maps to 0, as in TrailMix's precompute_GAM)
@@ -155,7 +173,11 @@ static vector<AlignmentInfo*>* analyse_GAM(
             
 
             unordered_map<string, int> pathCounts;
-            auto [graph_seq, read_seq, mppg_sizes] = reconstruct_graph_sequence(graph, a.path(), a.sequence());
+            // [FIX 7] reconstruct_graph_sequence_fixed (vgan_utils.h): same layout (one mppg_sizes entry per edit, both strings in
+            // read order), but soft clips are detected on the first/last edit of the whole path and the deletion '-' columns are
+            // inserted at the right place in read_seq when an insertion precedes them. The original is still used by TrailMix.
+            // OLD:             auto [graph_seq, read_seq, mppg_sizes] = reconstruct_graph_sequence(graph, a.path(), a.sequence());
+            auto [graph_seq, read_seq, mppg_sizes] = reconstruct_graph_sequence_fixed(graph, a.path(), a.sequence());
             // [FIX 1,2,3] see the explanation above analyse_GAM
             // OLD:             int baseIX = a.path().mapping()[0].position().is_reverse() ? a.sequence().size() - 1 : 0;
             // OLD:             int baseOnRead = baseIX;
@@ -273,8 +295,18 @@ static vector<AlignmentInfo*>* analyse_GAM(
                         ++readPosEnd;
                     }
                 }
-                auto qualityIndex = [&](size_t s) { return std::min<int>(readPosOf[s], (int)a.quality().size() - 1); };
-                auto damageIndex  = [&](size_t s) { return std::min<int>(readPosOf[s], Lseq - 1); };
+                // [FIX 9] a GAM without base qualities (e.g. -g input) used to read a.quality()[-1]. Such reads now get Phred 30, and
+                // every quality is clamped to the range of qscore_vec.
+                // OLD:                 auto qualityIndex = [&](size_t s) { return std::min<int>(readPosOf[s], (int)a.quality().size() - 1); };
+                // OLD:                 auto damageIndex  = [&](size_t s) { return std::min<int>(readPosOf[s], Lseq - 1); };
+                auto baseQuality = [&](size_t s) {
+                    constexpr int DEFAULT_PHRED = 30;
+                    int q = DEFAULT_PHRED;
+                    if (!a.quality().empty()) {
+                        q = static_cast<unsigned char>(a.quality()[std::min<int>(readPosOf[s], (int)a.quality().size() - 1)]);
+                    }
+                    return std::min<int>(q, (int)qscore_vec.size() - 1);
+                };
                 int mismatch = 0;
                 int unsup = 0;
                 for (int m = 0; m < pathNames.size(); ++m)
@@ -318,12 +350,12 @@ static vector<AlignmentInfo*>* analyse_GAM(
 #endif
                             // [FIX 3] s is the position inside the chunk, not in the read
                             // OLD:                             int base_quality = a.quality()[s];
-                            int base_quality = a.quality()[qualityIndex(s)];
+                            int base_quality = baseQuality(s);
                             if (nodeSeq[s] == 'N' || partReadSeq[s] == 'N')
                             {
                                 pathMap[pathNames[m]] += log(0.25);
 
-#ifdef DEBUGANALYSEGAM          
+#ifdef DEBUGANALYSEGAM
                                 get<3>(sancheck[pathNames[m]]) += 1;
                                 get<8>(sancheck[pathNames[m]]) += log((qscore_vec[base_quality])/3);
 #endif
@@ -486,7 +518,7 @@ static vector<AlignmentInfo*>* analyse_GAM(
                                     double acc = 0.0;
                                     for (int bd = 0; bd < 4; bd++) {
                                         double pSeqErr = (bd == readBaseIX) ? (1 - qscore_vec[base_quality]) : (qscore_vec[base_quality] / 3);
-                                        acc += subDeamDiNuc[Lseq][damageIndex(s)].p[bs][bd] * pSeqErr;
+                                        acc += damageCell(Lseq, readPosOf[s]).p[bs][bd] * pSeqErr;   // [FIX 9] OLD: subDeamDiNuc[Lseq][damageIndex(s)]
                                     }
                                     damageSeqErr[bs] = max(0.0001, min(1.0, acc));
                                 }
@@ -540,7 +572,7 @@ static vector<AlignmentInfo*>* analyse_GAM(
                             unsup++;
                             // [FIX 3] s is the position inside the chunk, not in the read
                             // OLD:                             int base_quality = a.quality()[s];
-                            int base_quality = a.quality()[qualityIndex(s)];
+                            int base_quality = baseQuality(s);
                             if (nodeSeq[s] == 'N' || partReadSeq[s] == 'N')
                             {
 

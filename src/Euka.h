@@ -49,7 +49,8 @@ private:
     //const unsigned int MINIMUMMQ = 29;
     double base_freq [int ('T') +1];
     double t_T_ratio [int ('T') +1][int ('T') +1];
-    bool rare_bases [int ('Y') ];
+    // [EUKA FIX] was `bool rare_bases[int('Y')]`, so rare_bases['Y'] was out of bounds; indexed by (unsigned char)
+    bool rare_bases [256];
 
     constexpr double get_p_seq_error(const int &Q);
     
@@ -73,7 +74,8 @@ public:
                             const char * fifo_A, const vg::subcommand::Subcommand* sc,
                             const string & tmpdir, const string & cwdProg, const string &prefix, const string &minprefix);
     
-    tuple<vector<NodeInfo *>, int, bdsg::HashGraph, vector<vector<bool>>, vector<string>> readPathHandleGraph(string &ogfilename, int n_threads, string &gbtwfilename, string &db_prefix,  vector<Clade *> *&  clade_vec);
+    // build_node_path_matrix=false skips the GBWT node x path matrix (euka never reads it; ~5 GB for euka_db)
+    tuple<vector<NodeInfo *>, int, bdsg::HashGraph, vector<vector<bool>>, vector<string>> readPathHandleGraph(string &ogfilename, int n_threads, string &gbtwfilename, string &db_prefix,  vector<Clade *> *&  clade_vec, bool build_node_path_matrix = true);
     // get the average damage profile of all clades for 2.round euka input
 
     Euka();

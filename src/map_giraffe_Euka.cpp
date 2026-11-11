@@ -1,6 +1,7 @@
 #include "Euka.h"
 #include "index_registry.hpp"
 #include <random>
+#include <filesystem>
 
 
 //#define DEBUGGIRAFFE
@@ -53,6 +54,45 @@ void Euka::map_giraffe(string fastq1filename, string fastq2filename, const int n
     IndexingParameters::short_read_minimizer_k = 20;
     IndexingParameters::short_read_minimizer_w = 10;
 
+    // [EUKA FIX] giraffe caches the rebuilt minimizer/zipcode index next to the graph as
+    // <prefix>.shortread.withzip.min / <prefix>.shortread.zipcodes. Re-loading that cache in a later run trips
+    // `SnarlDistanceIndex::get_node_from_sentinel: Assertion is_chain(parent_chain)` (see CLAUDE.md "Giraffe index cache
+    // gotcha"), so remove it before every mapping run.
+    {
+        namespace stdfs = std::filesystem;
+        const stdfs::path prefix_path(prefix);
+        const stdfs::path dir = prefix_path.has_parent_path() ? prefix_path.parent_path() : stdfs::path(".");
+        const string base = prefix_path.filename().string() + ".";
+        std::error_code ec;
+        vector<stdfs::path> stale_cache;
+        for (stdfs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const string fname = it->path().filename().string();
+            if (fname.rfind(base, 0) == 0 && fname.find(".shortread.") != string::npos) {
+                stale_cache.emplace_back(it->path());
+            }
+        }
+        for (const auto &cache_file : stale_cache) {
+            std::error_code rec;
+            stdfs::remove(cache_file, rec);
+            if (rec) {
+                cerr << "[euka] Warning: could not remove stale giraffe cache " << cache_file.string() << " (" << rec.message()
+                     << "); giraffe may crash re-loading it. Delete it by hand." << endl;
+            }
+        }
+        if (ec) {
+            cerr << "[euka] Warning: could not scan " << dir.string() << " for stale giraffe cache files (" << ec.message() << ")" << endl;
+        }
+    }
+
+    if (fastq1filename == "") {
+        std::cout.rdbuf(normal_cout);
+        throw std::runtime_error("[euka] Error, no input reads: give -fq1 (and optionally -fq2) or a GAM file with -g");
+    }
+
+    // [EUKA FIX] -t was parsed but never passed to giraffe, which then used its default thread count
+    const string n_threads_str = to_string(n_threads);
+    int giraffe_ret = 0;
+
     if (fastq1filename != "" && fastq2filename != "")
 	{
 
@@ -66,6 +106,8 @@ void Euka::map_giraffe(string fastq1filename, string fastq2filename, const int n
 	    arguments.emplace_back(prefix + ".dist");
 	    arguments.emplace_back("-m");
 	    arguments.emplace_back(minimizer_to_use);
+	    arguments.emplace_back("-t");
+	    arguments.emplace_back(n_threads_str);
 	    char** argvtopass = new char*[arguments.size()];
 	    for (int i=0;i<arguments.size();i++) {
 		argvtopass[i] = const_cast<char*>(arguments[i].c_str());
@@ -74,7 +116,8 @@ void Euka::map_giraffe(string fastq1filename, string fastq2filename, const int n
 	    auto* sc = vg::subcommand::Subcommand::get(arguments.size(), argvtopass);	    
 	    auto normal_cerr = cerr.rdbuf();
 	    //std::cerr.rdbuf(NULL);
-	    (*sc)(arguments.size(), argvtopass);
+	    giraffe_ret = (*sc)(arguments.size(), argvtopass);
+	    delete[] argvtopass;
 	    //std::cerr.rdbuf(normal_cerr);
 
 	}
@@ -89,6 +132,8 @@ void Euka::map_giraffe(string fastq1filename, string fastq2filename, const int n
 	    arguments.emplace_back(prefix + ".dist");
 	    arguments.emplace_back("-m");
 	    arguments.emplace_back(minimizer_to_use);
+	    arguments.emplace_back("-t");
+	    arguments.emplace_back(n_threads_str);
 
 	    if (interleaved) {
 		arguments.emplace_back("-i");
@@ -105,13 +150,17 @@ void Euka::map_giraffe(string fastq1filename, string fastq2filename, const int n
 	    auto* sc = vg::subcommand::Subcommand::get(arguments.size(), argvtopass);
 	    auto normal_cerr = cerr.rdbuf();
 	    //std::cerr.rdbuf(NULL);
-	    (*sc)(arguments.size(), argvtopass);
+	    giraffe_ret = (*sc)(arguments.size(), argvtopass);
 	    //std::cerr.rdbuf(normal_cerr);
 	    delete[] argvtopass;
 
 	}
 
     std::cout.rdbuf(normal_cout);
+    // [EUKA FIX] a giraffe failure used to be silent (the reader just saw an empty GAM)
+    if (giraffe_ret != 0) {
+        throw std::runtime_error("[euka] Error, vg giraffe failed with exit code " + to_string(giraffe_ret));
+    }
     std::cerr << "Reads mapped" << endl;
 }
 

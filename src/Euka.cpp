@@ -1,6 +1,10 @@
 #include "Euka.h"
 #include "HaploCart.h"
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstring>
 #include "crash.hpp"
 #include "preflight.hpp"
 #include "config/allocator_config.hpp"
@@ -62,7 +66,8 @@ vector <double> Euka::get_avg(vector<double> dam, int l, int no_clades){
     }
 
     for (int j = 0; j<sum.size(); j++){
-        av.emplace_back(sum[j]/no_clades);
+        // [EUKA FIX] no detected clades -> 0 instead of 0/0 = NaN
+        av.emplace_back(no_clades > 0 ? sum[j]/no_clades : 0.0);
     }
     
     return av;
@@ -89,22 +94,22 @@ const string Euka::usage() const{
           "\n\nDamage example:\n"+
                   "\n\tvgan euka -fq1 seqreads.fq.gz --deam5p ../share/damageProfiles/dhigh5.prof --deam3p ../share/damageProfiles/dhigh3.prof\n"+
           "\n\nUser specific MCMC example:\n"+
-                  "\n\tvgan euka -fq1 seqreads.fq.gz -iter 100000 -burnin 1000"
+                  "\n\tvgan euka -fq1 seqreads.fq.gz --iter 100000 --burnin 1000"
 
           
 
                   "\n\n"+
                   "Input options:\n"+
                   "\t\t"+""  +"" +"--euka_dir [STR]" + "\t" + "euka database location (default: current wroking directory)\n"+  
-                  "\t\t"+""  +"" +"--dbprefix [STR]" + "\t" + "database prefix name (defualt: euka_db)\n"+
+                  "\t\t"+""  +"" +"--dbprefix [STR]" + "\t" + "database prefix name (default: euka_db)\n"+
                   "\t\t"+""  +"" +"-fq1 [STR]"   +"\t\t" + "Input FASTQ file (for merged and single-end reads)"+"\n"+
                   "\t\t"+""  +"" +"-fq2 [STR]"   +"\t\t" + "Second input FASTQ file (for paired-end reads)"+"\n"+
                   "\t\t"+""  +"" +"-i"   +"\t\t\t" + "Paired-end reads are interleaved (default: false)"+"\n"+
                   "\t\t"+""  +"" +"-g [STR]"   +"\t\t" + "GAM input file"+"\n"+ 
-                  "\t\t"+""  +"" +"-M [STR]"   +"\t\t" + "Alternative minimizer prefix input (defualt: euka_db)"+"\n"+
+                  "\t\t"+""  +"" +"-M [STR]"   +"\t\t" + "Alternative minimizer prefix input (default: same as --dbprefix)"+"\n"+
                   "\t\t"+""  +"" +"-o [STR]"   +"\t\t" + "Output file prefix (default: euka_output) "+"\n"+
                   "\t\t"+""  +"" +"-t"   +"\t\t\t" + "Number of threads (-1 for all available)"+"\n"+
-                  "\t\t"+""  +"" +"-Z"   +"\t\t\t" + "Temporary directory (default: /tmp)"+"\n"+
+                  "\t\t"+""  +"" +"-z [STR]"   +"\t\t" + "Temporary directory (default: /tmp)"+"\n"+
                   "\n"+
                   "Filter options:\n"+
                   "\t\t"+""  +"" +"--minMQ [INT]"    +"\t\t"      +"Set the mapping quality minimum for a fragment (default: 29)"+"\n"+
@@ -117,12 +122,12 @@ const string Euka::usage() const{
 		          "\t\t"+""  +"" +"--deam5p"   +"\t\t"      +"[.prof]"  +"\t"+"5p deamination frequency for eukaryotic species (default: no damage)"+"\n"+
 		          "\t\t"+""  +"" +"--deam3p"   +"\t\t"      +"[.prof]"  +"\t"+"3p deamination frequency for eukaryotic species (default: no damage)"+"\n"+
                   "\t\t"+""  +"" +"-l [INT]"   +"\t\t" + "Set length for substitution matrix (default: 5)"+"\n"+ // Mikkels argument
-                  "\t\t"+""  +"" +"--out_dir [STR]"   +"\t\t" + "Path for output prof-file (default: current wroking directory)"+"\n"+ // Mikkels argument
+                  "\t\t"+""  +"" +"--out_dir [STR]"   +"\t\t" + "Directory for the output prof-files (default: next to the -o prefix)"+"\n"+ // Mikkels argument
                   "\n"+
                   "Markov chain Monte Carlo options:"+"\n"+
                   "\t\t"+""  +"" +"--no-mcmc"     +"\t\t"   +"The MCMC does not run (default: false)"+"\n"+
                   "\t\t"+""  +"" +"--iter [INT]"      +"\t\t"   +"Define the number of iterartions for the MCMC (default: 10000)"+"\n"+
-                  "\t\t"+""  +"" +"--burnin [INT]"      +"\t\t"   +"Define the burnin period for the MCMC (default: 100)"+"\n"+
+                  "\t\t"+""  +"" +"--burnin [INT]"      +"\t\t"   +"Define the burnin period for the MCMC, must be smaller than --iter (default: 100)"+"\n"+
                   "\n"+
                   "Additional output option:\n"+
                   "\t\t"+""  +"" +"--outFrag"     +"\t\t"   +"Outputs a file with all read names per taxonomic group (default: false)"+"\n"
@@ -178,7 +183,9 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
     string euka_dir = "../share/vgan/euka_dir/";
     string dbprefixS = "euka_db";
     int lengthToProf = 5;
-    string prof_out_file_path = getFullPath(cwdProg+"../");
+    // [EUKA FIX] --out_dir was parsed but never used for output (only a directory was created)
+    // OLD: string prof_out_file_path = getFullPath(cwdProg+"../");
+    string prof_out_file_path = "";
     unsigned int MINNUMOFBINS = 6; 
     unsigned int MINNUMOFREADS = 10; 
     unsigned int MINIMUMMQ = 29;
@@ -186,7 +193,8 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
     double ENTROPY_SCORE_THRESHOLD = 1.17;
     bool outFrag = false;
     string outGroup = "";
-    string altMin = dbprefixS;
+    // [EUKA FIX] was `altMin = dbprefixS` before parsing, so -M ignored --dbprefix; resolved after parsing
+    string altMin = "";
     bool safari = false;
 
 
@@ -306,12 +314,13 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
         if(string(argv[i]) == "-t"){
         if (stoi(argv[i+1]) < -1 || stoi(argv[i+1]) == 0) {throw std::runtime_error("[euka] Error, invalid number of threads");}
         if (stoi(argv[i+1]) == -1) {n_threads = std::thread::hardware_concurrency();}
-        else if (stoi(argv[i+1]) <= std::thread::hardware_concurrency()) {
+        else if (stoi(argv[i+1]) <= (int)std::thread::hardware_concurrency()) {
                 n_threads = stoi(argv[i+1]);
                                                                          }
         else {
-               cerr << "[euka] Warning, specified number of threads is greater than the number available. Using " << n_threads << " threads\n";
                n_threads = std::thread::hardware_concurrency();
+               // [EUKA FIX] printed n_threads before assigning it
+               cerr << "[euka] Warning, specified number of threads is greater than the number available. Using " << n_threads << " threads\n";
              }
             continue;
                                    }
@@ -354,6 +363,26 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
 
 
     bool populateAlignmentVector=false;
+
+    if (altMin == "") {altMin = dbprefixS;}
+    if (run_mcmc && iter <= burnin) {
+        throw std::runtime_error("[euka] Error, --iter (" + to_string(iter) + ") must be larger than --burnin (" + to_string(burnin) + ")");
+    }
+    if (fastq1filename == "" && gamfilename == "") {
+        throw std::runtime_error("[euka] Error, no input: give -fq1 (FASTQ) or -g (GAM)");
+    }
+    // per-clade and combined damage profiles are written to <out_dir>/<basename of -o> if --out_dir is given,
+    // otherwise next to the -o prefix (as before)
+    string prof_prefix = outputfilename;
+    if (prof_out_file_path != "") {
+        if (prof_out_file_path.back() != '/') {prof_out_file_path += "/";}
+        std::error_code mkdir_ec;
+        fs::create_directories(prof_out_file_path, mkdir_ec);
+        if (!fs::is_directory(prof_out_file_path)) {
+            throw std::runtime_error("[euka] Error, could not create --out_dir " + prof_out_file_path);
+        }
+        prof_prefix = prof_out_file_path + fs::path(outputfilename).filename().string();
+    }
 
     if(!euka_dirspecified){
         euka_dir = cwdProg + euka_dir;
@@ -409,14 +438,14 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
     vector<Clade *> * clade_vec = load_clade_info(cladefilename, lengthToProf);
     cerr << "... done!" << endl;
     if (clade_vec->empty()) {
-    throw std::runtime_error("Error: The clade vector is empty. Unable to proceed. Check if the soibean.clade file is not empty.");
+    throw std::runtime_error("Error: The clade vector is empty. Unable to proceed. Check that " + cladefilename + " is not empty.");
     }
         cerr << "-------------------------------" << endl;
 
 
     cerr << "Reading in variation graph ..." << endl;
 
-    auto [nodevector, minid, graph, node_path_matrix, path_names] = Euka().readPathHandleGraph(ogfilename, 1, gbtwfilename, dbprefixS, clade_vec);
+    auto [nodevector, minid, graph, node_path_matrix, path_names] = Euka().readPathHandleGraph(ogfilename, 1, gbtwfilename, dbprefixS, clade_vec, false);
 
 
     
@@ -469,6 +498,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
 
 
     // array to store bools for rare base call: WSMKRYBDHVN
+    std::fill(std::begin(rare_bases), std::end(rare_bases), false);
     rare_bases['W'] = true;
     rare_bases['M'] = true;
     rare_bases['K'] = true;
@@ -490,7 +520,10 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
 
     string first_fifo = tmpdir + random_string(7);
     const char * fifo_A = first_fifo.c_str();
-    mkfifo(fifo_A, 0666);
+    // [EUKA FIX] mkfifo's return value was not checked
+    if (mkfifo(fifo_A, 0666) != 0) {
+        throw std::runtime_error("[euka] Error, could not create FIFO " + first_fifo + " (check -z temporary directory): " + strerror(errno));
+    }
     pid_t wpid;
     int status = 0;
     pid_t pid1 = fork();
@@ -505,9 +538,15 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
 
         cerr << "Mapping reads..." << endl;
        
+        // [EUKA FIX] an exception in the child used to unwind into the parent's code path; report and exit non-zero instead
+        try {
         Euka::map_giraffe(fastq1filename, fastq2filename, n_threads, interleaved,
 
                       fifo_A, sc, tmpdir, euka_dir, dbprefix, altMinFull);
+        } catch (const std::exception &e) {
+            cerr << e.what() << endl;
+            _exit(1);
+        }
     
 
     while ((wpid = wait(&status)) > 0);
@@ -520,7 +559,8 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
            ifstream src(gamfilename);
            ofstream dst(fifo_A);
            dst << src.rdbuf();
-           exit(0); 
+           dst.close();
+           exit((src.bad() || dst.fail()) ? 1 : 0); 
        }
    }
 
@@ -535,7 +575,15 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
                                              nodevector,qscore_vec, base_freq, t_T_ratio, rare_bases,\
                                              chunks, dmg.subDeamDiNuc, lengthToProf, prof_out_file_path, MINIMUMMQ,\
                                              MINNUMOFREADS, MINNUMOFBINS, ENTROPY_SCORE_THRESHOLD, MAXIMUMOFBINS);
+    // [EUKA FIX] the mapping child was never waited for and its exit status was ignored: a giraffe failure looked like
+    // "no reads mapped" and produced normal-looking output
+    int child_status = 0;
+    const pid_t waited = waitpid(pid1, &child_status, 0);
     remove(fifo_A);
+    if (waited != pid1 || !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+        throw std::runtime_error(string("[euka] Error, ") + (gamfilename == "" ? "read mapping (vg giraffe)" : "reading the GAM input") +
+                                 " failed; no output written");
+    }
     cerr << " .. done!" << endl;
     cerr << "\t-------------------------------" << endl;
 
@@ -559,20 +607,26 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
         }
     }else if (outFrag == true && !clade_id_list.empty() && outGroup != ""){
 
+        // [EUKA FIX] `for (int j; ...)` used an uninitialised j, and the outgroup was appended to clade_id_list, which
+        // then made it an MCMC component (and a duplicate if it was detected). Use a separate list for this file only.
         int extra_id = -1;
-        for (int j; j<chunks.size(); j++){
+        for (size_t j = 0; j<chunks.size(); j++){
             if (clade_vec->at(j*6+1)->name == outGroup){
                 extra_id =clade_vec->at(j*6+1)->id;
             }
         }
 
-        clade_id_list.emplace_back(extra_id);
+        // OLD: clade_id_list.emplace_back(extra_id);
+        vector<int> frag_id_list = clade_id_list;
+        if (extra_id != -1 && std::find(frag_id_list.begin(), frag_id_list.end(), extra_id) == frag_id_list.end()){
+            frag_id_list.emplace_back(extra_id);
+        }
         ofstream outnameStorage((outputfilename + "_FragNames.tsv").c_str(), ios::trunc);
-        for (int i = 0; i < clade_id_list.size(); ++i){
-            outnameStorage << clade_vec->at(clade_id_list.at(i)*6+1)->name << '\t';
-            for (int s = 1; s<clade_vec->at(clade_id_list.at(i)*6+1)->nameStorage.size(); ++s){
-                    outnameStorage << clade_vec->at(clade_id_list.at(i)*6+1)->nameStorage.at(s);
-                    if (s != clade_vec->at(clade_id_list.at(i)*6+1)->nameStorage.size() -1){
+        for (int i = 0; i < frag_id_list.size(); ++i){
+            outnameStorage << clade_vec->at(frag_id_list.at(i)*6+1)->name << '\t';
+            for (int s = 1; s<clade_vec->at(frag_id_list.at(i)*6+1)->nameStorage.size(); ++s){
+                    outnameStorage << clade_vec->at(frag_id_list.at(i)*6+1)->nameStorage.at(s);
+                    if (s != clade_vec->at(frag_id_list.at(i)*6+1)->nameStorage.size() -1){
                         outnameStorage << '\t';
                     }
                 }
@@ -583,6 +637,11 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
 
 
 ///////// RUN MCMC ////////
+
+    size_t max_printed_bins = 0;
+    for (const auto &clade_chunks : chunks){
+        if (!clade_chunks.empty()) {max_printed_bins = std::max(max_printed_bins, clade_chunks.size() - 1);}
+    }
 
 
     if (clade_id_list.size() < 2 || run_mcmc == false){
@@ -599,9 +658,10 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
         out << "#Taxa" << '\t' << "detected"<< '\t'<< "Number_of_reads" << '\t' << "proportion_estimate" << '\n';
         outsurv << "#Taxa" << '\t' << "detected"<< '\t'<< "Number_of_reads" << '\t' << "proportion_estimate" << '\n';
         outbin << "#Taxa" << '\t';
-            for (int bins=0; bins<21; bins++){
+            // [EUKA FIX] header had a fixed 21 bins; clades have 10-15 bins, of which all but the last are printed
+            for (size_t bins=0; bins<max_printed_bins; bins++){
                 outbin << "bin" << bins << '\t' <<"entropy"; 
-                if (bins != 20){
+                if (bins != max_printed_bins-1){
                     outbin << '\t';
                 }
             }
@@ -678,7 +738,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
                 for (int j = 0; j<chunks[i].size()-1; j++){
                     outbin << std::fixed << std::setprecision(5);
                     outbin << get<3>(chunks[i].at(j)) << '\t' << get<2>(chunks[i].at(j));
-                    if (j != chunks[i].size() -1){
+                    if (j != chunks[i].size() -2){ // [EUKA FIX] was -1 (always true): trailing tab
                         outbin << '\t';
                     }
 
@@ -698,14 +758,11 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
                 }
                 outinSize << endl; 
 
-                for (int index = 0; index<clade_list_id.size();index++) {
-                    out << init_vec.at(index);
-                    outsurv << init_vec.at(index);
-                    if (index != clade_list_id.size()-1){
-                        out << '\t';
-                        outsurv <<'\t';
-                    }
-                }
+                // [EUKA FIX] printed init_vec[0..k] on the k-th detected row (rows grew by one column each);
+                // init_vec is in the same order as clade_list_id, so this clade's proportion is the last one added
+                // OLD: for (int index = 0; index<clade_list_id.size();index++) { out << init_vec.at(index); ... }
+                out << init_vec.at(clade_list_id.size()-1);
+                outsurv << init_vec.at(clade_list_id.size()-1);
                 
             
                 out << endl;
@@ -720,18 +777,8 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
         /// Mikkel code begin ///
         // Print the clades that have been found
         // check if the program should write output files or to stdout
-        string prof_out_file = outputfilename;
-        string count_out_file = outputfilename;
-        if (prof_out_file_path != outputfilename) {
-            // Check for correct end of file-path
-            if (prof_out_file_path.back() != '/') {
-                prof_out_file_path = prof_out_file_path + "/";
-            }
-            // check if out-folder exits, if not then create folder
-            if (!fs::is_directory(prof_out_file_path) || !fs::exists(prof_out_file_path)) { // Check if src folder exists
-                fs::create_directory(prof_out_file_path); // create src folder
-            }
-        }
+        // [EUKA FIX] the --out_dir directory is created after argument parsing; files go to prof_prefix
+        string prof_out_file = prof_prefix;
             
         vector<double>end5ct;
         vector<double>end3ct;
@@ -750,7 +797,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
             Baseshift baseshift_data_array(lengthToProf, baseshift_data_array_location);
             
             // make filename for clades
-            prof_out_file = outputfilename + "_" + clade_vec->at(clade_list_id[i]*6+1)->name + ".prof";
+            prof_out_file = prof_prefix + "_" + clade_vec->at(clade_list_id[i]*6+1)->name + ".prof";
             
             vector <vector <double >> dam;
             // Display substitution matrix for cladeqq
@@ -796,7 +843,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
             Baseshift baseshift_data_array(lengthToProf, baseshift_data_array_location);
             
             // make filename for clades
-            prof_out_file = outputfilename + "_" + clade_vec->at(extra_id*6+1)->name + ".prof";
+            prof_out_file = prof_prefix + "_" + clade_vec->at(extra_id*6+1)->name + ".prof";
             
             vector <vector <double >> rest;
             // Display substitution matrix for cladeqq
@@ -807,14 +854,14 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
         
         // // Mikkel code ends // //
 
-        vector<double> end5ct_av = get_avg(end5ct, lengthToProf, clade_id_list.size());
-        vector<double> end3ct_av = get_avg(end3ct, lengthToProf, clade_id_list.size());
-        vector<double> end5ga_av = get_avg(end5ga, lengthToProf, clade_id_list.size());
-        vector<double> end3ga_av = get_avg(end3ga, lengthToProf, clade_id_list.size());
+        vector<double> end5ct_av = get_avg(end5ct, lengthToProf, clade_list_id.size());
+        vector<double> end3ct_av = get_avg(end3ct, lengthToProf, clade_list_id.size());
+        vector<double> end5ga_av = get_avg(end5ga, lengthToProf, clade_list_id.size());
+        vector<double> end3ga_av = get_avg(end3ga, lengthToProf, clade_list_id.size());
 
         /// output combined damagefile for secondary euka run:
 
-        ofstream outdamall((outputfilename +"_5p.prof").c_str(), ios::trunc);
+        ofstream outdamall((prof_prefix +"_5p.prof").c_str(), ios::trunc);
         outdamall <<"A>C\tA>G\tA>T\tC>A\tC>G\tC>T\tG>A\tG>C\tG>T\tT>A\tT>C\tT>G" << endl;
         for (int pas = 0; pas<end5ct_av.size(); pas++){
 
@@ -836,7 +883,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
 
         }
 
-        ofstream outdamall2((outputfilename +"_3p.prof").c_str(), ios::trunc);
+        ofstream outdamall2((prof_prefix +"_3p.prof").c_str(), ios::trunc);
         outdamall2 <<"A>C\tA>G\tA>T\tC>A\tC>G\tC>T\tG>A\tG>C\tG>T\tT>A\tT>C\tT>G" << endl;
 
         reverse(end3ga_av.begin(), end3ga_av.end());
@@ -894,12 +941,14 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
         ofstream outinSize((outputfilename + "_inSize.tsv").c_str(), ios::trunc);
 
         
-        out << "#Taxa" << '\t' << "detected"<< '\t'<< "Number_of_reads" << '\t' << "proportion_estimate" << '\t' << "85%_confidence_interval_lower_bound" << '\t' << "85%_confidence_interval_higher_bound" << '\t' << "95%_confidence_interval_lower_bound" << '\t' << "95%_confidence_interval_higher_bound" << '\n';
-        outsurv << "#Taxa" << '\t' << "detected"<< '\t'<< "Number_of_reads" << '\t' << "proportion_estimate" << '\t' << "85%_confidence_interval_lower_bound" << '\t' << "85%_confidence_interval_higher_bound" << '\t' << "95%_confidence_interval_lower_bound" << '\t' << "95%_confidence_interval_higher_bound" << '\n';
+        // [EUKA FIX] the intervals are the 15-85% and 5-95% posterior quantiles, i.e. 70% and 90% intervals (headers said 85%/95%)
+        out << "#Taxa" << '\t' << "detected"<< '\t'<< "Number_of_reads" << '\t' << "proportion_estimate" << '\t' << "70%_credible_interval_lower_bound" << '\t' << "70%_credible_interval_higher_bound" << '\t' << "90%_credible_interval_lower_bound" << '\t' << "90%_credible_interval_higher_bound" << '\n';
+        outsurv << "#Taxa" << '\t' << "detected"<< '\t'<< "Number_of_reads" << '\t' << "proportion_estimate" << '\t' << "70%_credible_interval_lower_bound" << '\t' << "70%_credible_interval_higher_bound" << '\t' << "90%_credible_interval_lower_bound" << '\t' << "90%_credible_interval_higher_bound" << '\n';
         outbin << "#Taxa" << '\t';
-            for (int bins=0; bins<21; bins++){
+            // [EUKA FIX] header had a fixed 21 bins; clades have 10-15 bins, of which all but the last are printed
+            for (size_t bins=0; bins<max_printed_bins; bins++){
                 outbin << "bin" << bins << '\t' <<"entropy"; 
-                if (bins != 20){
+                if (bins != max_printed_bins-1){
                     outbin << '\t';
                 }
             }
@@ -995,7 +1044,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
                 for (int index = (clade_list_id.size()-1)*5; index<clade_list_id.size()*5;index++) {
                     out << clade_res.at(index);
                     outsurv << clade_res.at(index);
-                    if (index != clade_res.size()-1){
+                    if (index != (int)clade_list_id.size()*5-1){ // [EUKA FIX] was clade_res.size()-1: trailing tab on all but the last row
                         out << '\t';
                         outsurv << '\t';
                     }
@@ -1014,18 +1063,8 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
         
         // Print the clades that have been found
         // check if the program should write output files or to stdout
-        string prof_out_file = euka_dir;
-        string count_out_file = euka_dir;
-        if (prof_out_file_path != outputfilename) {
-            // Check for correct end of file-path
-            if (prof_out_file_path.back() != '/') {
-                prof_out_file_path = prof_out_file_path + "/";
-            }
-            // check if out-folder exits, if not then create folder
-            if (!fs::is_directory(prof_out_file_path) || !fs::exists(prof_out_file_path)) { // Check if src folder exists
-                fs::create_directory(prof_out_file_path); // create src folder
-            }
-        }
+        // [EUKA FIX] the --out_dir directory is created after argument parsing; files go to prof_prefix
+        string prof_out_file = prof_prefix;
             
         vector<double>end5ct;
         vector<double>end3ct;
@@ -1043,7 +1082,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
             Baseshift baseshift_data_array(lengthToProf, baseshift_data_array_location);
             
             // make filename for clades
-            prof_out_file = outputfilename + "_" + clade_vec->at(clade_list_id[i]*6+1)->name + ".prof";
+            prof_out_file = prof_prefix + "_" + clade_vec->at(clade_list_id[i]*6+1)->name + ".prof";
             //count_out_file = outputfilename + clade_vec->at(clade_list_id[i]*6+1)->name + ".count";
             
             vector <vector <double >> dam;
@@ -1090,7 +1129,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
             Baseshift baseshift_data_array(lengthToProf, baseshift_data_array_location);
             
             // make filename for clades
-            prof_out_file = outputfilename + "_" + clade_vec->at(extra_id*6+1)->name + ".prof";
+            prof_out_file = prof_prefix + "_" + clade_vec->at(extra_id*6+1)->name + ".prof";
             
             vector <vector <double >> rest;
             // Display substitution matrix for cladeqq
@@ -1101,14 +1140,14 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
         
         // // Mikkel code ends // //
 
-            vector<double> end5ct_av = get_avg(end5ct, lengthToProf, clade_id_list.size());
-            vector<double> end3ct_av = get_avg(end3ct, lengthToProf, clade_id_list.size());
-            vector<double> end5ga_av = get_avg(end5ga, lengthToProf, clade_id_list.size());
-            vector<double> end3ga_av = get_avg(end3ga, lengthToProf, clade_id_list.size());
+            vector<double> end5ct_av = get_avg(end5ct, lengthToProf, clade_list_id.size());
+            vector<double> end3ct_av = get_avg(end3ct, lengthToProf, clade_list_id.size());
+            vector<double> end5ga_av = get_avg(end5ga, lengthToProf, clade_list_id.size());
+            vector<double> end3ga_av = get_avg(end3ga, lengthToProf, clade_list_id.size());
 
             /// output combined damagefile for secondary euka run:
 
-            ofstream outdamall((outputfilename +"_5p.prof").c_str(), ios::trunc);
+            ofstream outdamall((prof_prefix +"_5p.prof").c_str(), ios::trunc);
             outdamall <<"A>C\tA>G\tA>T\tC>A\tC>G\tC>T\tG>A\tG>C\tG>T\tT>A\tT>C\tT>G" << endl;
             for (size_t pas = 0; pas<end5ct_av.size(); pas++){
 
@@ -1130,7 +1169,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
 
             }
 
-            ofstream outdamall2((outputfilename +"_3p.prof").c_str(), ios::trunc);
+            ofstream outdamall2((prof_prefix +"_3p.prof").c_str(), ios::trunc);
             outdamall2 <<"A>C\tA>G\tA>T\tC>A\tC>G\tC>T\tG>A\tG>C\tG>T\tT>A\tT>C\tT>G" << endl;
 
             reverse(end3ga_av.begin(), end3ga_av.end());

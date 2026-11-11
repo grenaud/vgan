@@ -34,18 +34,27 @@ pair<unordered_map<string, vector<vector<double>>>, double> MCMC::processMCMCite
     unsigned int chainIndex = 0;
 
     
-    estimatesFile.open(num+"ProportionEstimates"+to_string(k)+".txt", std::ios::app | std::ios::out);
-    branchestimateFile.open(num+"BranchEstimate"+to_string(k)+".txt", std::ios::app | std::ios::out);
-    
+    // [FIX 14] The files used to be opened in append mode for every chain, so the header was repeated for each chain and a
+    // rerun with the same output prefix added to the old results. The first chain (0) of each k now truncates the file and
+    // writes the header once; later chains append.
+    // OLD: estimatesFile.open(num+"ProportionEstimates"+to_string(k)+".txt", std::ios::app | std::ios::out);
+    // OLD: branchestimateFile.open(num+"BranchEstimate"+to_string(k)+".txt", std::ios::app | std::ios::out);
+    const bool firstChain = (chain == 0);
+    const std::ios::openmode outMode = firstChain ? (std::ios::out | std::ios::trunc) : (std::ios::out | std::ios::app);
+    estimatesFile.open(num+"ProportionEstimates"+to_string(k)+".txt", outMode);
+    branchestimateFile.open(num+"BranchEstimate"+to_string(k)+".txt", outMode);
+
 
     // Check if the files are open
     if (!estimatesFile.is_open() || !branchestimateFile.is_open()) {
         std::cerr << "Failed to open the files." << std::endl;
         // Handle error appropriately
     }
-    // Write column names to both files.
-    estimatesFile << "Source\tChain\tMean Proportion Estimate\t5% CI\tMedian Proportion Estimate\t95% CI\tEffective Sample Size\tAutocorrelation\tVariance\n";
-    branchestimateFile << "Source\tChain\tMean Branch Position\t5% CI\tMedian Branch Position\t95% CI\tEffective Sample Size\tAutocorrelation\tVariance\tEffective Sample Size for the source estimation\n";
+    // Write column names to both files (once, by the first chain).
+    if (firstChain) {
+        estimatesFile << "Source\tChain\tMean Proportion Estimate\t5% CI\tMedian Proportion Estimate\t95% CI\tEffective Sample Size\tAutocorrelation\tVariance\n";
+        branchestimateFile << "Source\tChain\tMean Branch Position\t5% CI\tMedian Branch Position\t95% CI\tEffective Sample Size\tAutocorrelation\tVariance\tEffective Sample Size for the source estimation\n";
+    }
     double chainloglike = MCMCiterations[0].logLike;
     for (int source = 0; source < k; ++source) {
 
@@ -70,10 +79,9 @@ pair<unordered_map<string, vector<vector<double>>>, double> MCMC::processMCMCite
             }
             branchName = iteration.positions_tree[source].pos->longname;
             ++branchVisits[branchName];   // [FIX 6] count how often this source slot sits on each branch (see below the loop)
-            if (branchStatisticsMap.find(branchName) == branchStatisticsMap.end()) {
-                // If not, initialize it with an empty vector of vectors
-                branchStatisticsMap[branchName] = vector<vector<double>>();
-            }   
+            // [FIX 13] no empty entry for every visited branch any more: only the branch a source is reported under (below) gets
+            // statistics, so soibean.cpp's R-hat code never sees branches without data.
+            // OLD: if (branchStatisticsMap.find(branchName) == branchStatisticsMap.end()) { branchStatisticsMap[branchName] = vector<vector<double>>(); }
             
            
             proportionVec.emplace_back(iteration.proportions[source]);
@@ -540,6 +548,126 @@ std::vector<double> MCMC::sample_normal(std::vector<double>& x, double alpha) {
 
 
 
+// [FIX 15] soibean's copy of updatePosition (which stays unchanged for TrailMix), written so that the move is a symmetric random
+// walk on the tree and needs no Hastings term. A position is (pos, pos_branch): pos_branch is the fraction along the branch
+// from pos->parent (0) to pos (1); distances are in units of branches, as before. Differences to updatePosition:
+//  * At every junction the walk continues on one of the OTHER branches meeting there, chosen uniformly. Going up from a node
+//    X to its parent P this is P's own branch or a sibling of X (updatePosition only offered the siblings when X was an
+//    internal node, so a jump onto a leaf could never be reversed, and a leaf went up with probability 1 against 1/nchildren
+//    for the way down). Going down past a node it is one of its children, as before.
+//  * After switching to a sibling, the distance still to go is the remaining distance, not the original move distance.
+//  * The root of the unrooted tree has no branch of its own (dist 0), so its junction connects only its children; a source
+//    is never placed on the root itself (a starting position on the root is moved to the root end of a child branch).
+//  * Leaves reflect the walk, as before. Branch choices use the chain's own generator instead of rand().
+void MCMC::updatePositionSoibean(PosTree &current_position, double move_distance, bool move_forward, std::mt19937 &gen) {
+    if (current_position.pos == nullptr) {
+        throw std::runtime_error("Error: current position pointer is null.");
+    }
+    if (current_position.pos_branch < 0.0 || current_position.pos_branch > 1.0) {
+        throw std::runtime_error("Error: Initial pos_branch is out of valid range.");
+    }
+    if (move_distance < 0.0) {
+        throw std::runtime_error("Error: move distance cannot be negative.");
+    }
+    if (current_position.pos->parent == nullptr) {
+        if (current_position.pos->nchildren <= 0) {
+            throw std::runtime_error("Error: the tree consists of a single node.");
+        }
+        std::uniform_int_distribution<int> pick(0, current_position.pos->nchildren - 1);
+        current_position.pos = current_position.pos->children[pick(gen)];
+        current_position.pos_branch = 0.0;
+    }
+
+    double remaining = move_distance;
+    size_t steps = 0;
+    while (remaining > 0.0) {
+        if (++steps > 10000000) {
+            throw std::runtime_error("Error: updatePositionSoibean did not terminate.");
+        }
+        if (move_forward) {
+            if (current_position.pos_branch + remaining < 1.0) {
+                current_position.pos_branch += remaining;
+                remaining = 0.0;
+                break;
+            }
+            remaining -= (1.0 - current_position.pos_branch);
+            if (current_position.pos->nchildren <= 0 || current_position.pos->children == nullptr) {
+                // leaf: reflect
+                current_position.pos_branch = 1.0;
+                move_forward = false;
+                continue;
+            }
+            std::uniform_int_distribution<int> pick(0, current_position.pos->nchildren - 1);
+            current_position.pos = current_position.pos->children[pick(gen)];
+            current_position.pos_branch = 0.0;
+        } else {
+            if (current_position.pos_branch - remaining > 0.0) {
+                current_position.pos_branch -= remaining;
+                remaining = 0.0;
+                break;
+            }
+            remaining -= current_position.pos_branch;
+            spidir::Node* parent = current_position.pos->parent;
+            std::vector<spidir::Node*> options;
+            if (parent->parent != nullptr) {
+                options.push_back(parent);   // continue upwards on the parent's own branch (the root has none)
+            }
+            for (int c = 0; c < parent->nchildren; ++c) {
+                if (parent->children[c] != current_position.pos) {
+                    options.push_back(parent->children[c]);
+                }
+            }
+            if (options.empty()) {
+                // root with a single child: reflect
+                current_position.pos_branch = 0.0;
+                move_forward = true;
+                continue;
+            }
+            std::uniform_int_distribution<int> pick(0, static_cast<int>(options.size()) - 1);
+            spidir::Node* chosen = options[pick(gen)];
+            if (chosen == parent) {
+                current_position.pos = parent;
+                current_position.pos_branch = 1.0;   // lower end of the parent's branch, keep moving up
+            } else {
+                current_position.pos = chosen;       // sibling: enter at its upper end and move down
+                current_position.pos_branch = 0.0;
+                move_forward = true;
+            }
+        }
+    }
+    if (current_position.pos_branch < 0.0 || current_position.pos_branch > 1.0) {
+        throw std::runtime_error("Error: pos_branch is out of valid range after movement.");
+    }
+}
+
+// [FIX 15] soibean's proportion proposal (sample_normal stays unchanged for TrailMix): move mass d ~ N(0, sd) from one source
+// to another (ordered pair chosen uniformly). Symmetric, keeps the sum at 1; if a proportion would leave [0,1] the
+// proportions are returned unchanged (a self-transition, which keeps the proposal symmetric).
+std::vector<double> MCMC::sample_proportions_soibean(const std::vector<double>& x, double sd, std::mt19937 &gen) {
+    std::vector<double> result = x;
+    const int n = static_cast<int>(result.size());
+    if (n < 2) {
+        return result;
+    }
+    std::uniform_int_distribution<int> pick_i(0, n - 1);
+    std::uniform_int_distribution<int> pick_j(0, n - 2);
+    const int i = pick_i(gen);
+    int j = pick_j(gen);
+    if (j >= i) {
+        ++j;
+    }
+    std::normal_distribution<double> step(0.0, sd);
+    const double d = step(gen);
+    const double new_i = result[i] + d;
+    const double new_j = result[j] - d;
+    if (new_i < 0.0 || new_i > 1.0 || new_j < 0.0 || new_j > 1.0) {
+        return result;
+    }
+    result[i] = new_i;
+    result[j] = new_j;
+    return result;
+}
+
 std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams params, std::vector<MCMCiteration> state_t_vec, const bdsg::HashGraph& graph, vector<vector<string>> nodepaths, string num, int n_threads, int numPaths, int chainindex, double con) {
 
     const unsigned int n_sources = params.sources.size();
@@ -552,12 +680,34 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams par
     MCMCiteration state_t_1;
     double likelihood_t_1;
     std::random_device rd;
-    std::mt19937 gen(rd());
+    std::mt19937 gen(rd());   // one generator per chain; also drives the branch choices in updatePositionSoibean (no rand())
     std::uniform_real_distribution<> dis(0.0, 1.0);
     std::vector<PosTree> current_positions(n_sources);
     std::vector<double> random_numbers(n_sources);
     MCMCiteration state_t = initializeState(params);
     int accept_count = 0;
+
+    // [FIX 15] Starting state for the symmetric moves below.
+    //  * Proportions must sum to 1, because sample_proportions_soibean only moves mass between two sources (it used to be
+    //    renormalised by sample_normal at iteration 0).
+    //  * The root of the (unrooted) tree has no branch of its own (dist 0), so updatePositionSoibean never moves onto it; a
+    //    source that starts on the root is put at the root end (pos_branch 0) of one of its child branches instead, which is
+    //    the same point of the tree.
+    {
+        double theta_sum = 0.0;
+        for (const auto &p : state_t.positions_tree) { theta_sum += max(0.0, p.theta); }
+        for (size_t idx = 0; idx < state_t.positions_tree.size(); ++idx) {
+            auto &p = state_t.positions_tree[idx];
+            p.theta = (theta_sum > 0.0) ? max(0.0, p.theta) / theta_sum : 1.0 / state_t.positions_tree.size();
+            if (p.pos->parent == nullptr && p.pos->nchildren > 0) {
+                std::uniform_int_distribution<int> pick(0, p.pos->nchildren - 1);
+                p.pos = p.pos->children[pick(gen)];
+                p.pos_branch = 0.0;
+            }
+        }
+        state_t.proportions.clear();
+        for (const auto &p : state_t.positions_tree) { state_t.proportions.push_back(p.theta); }
+    }
 
     double proposal_sd; 
     double initSD;
@@ -572,7 +722,9 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams par
     double step2 = (0.1 - 1e-5)/((params.maxIter - params.burn)- 1);
 
     ogzstream mcmcout;
-    mcmcout.open((num+"Result"+to_string(n_sources)+to_string(chainindex)+".mcmc").c_str(), ios::out);
+    // [FIX 14] "_chain" separator: Result110 could be k=1/chain 10 or k=11/chain 0
+    // OLD: mcmcout.open((num+"Result"+to_string(n_sources)+to_string(chainindex)+".mcmc").c_str(), ios::out);
+    mcmcout.open((num+"Result"+to_string(n_sources)+"_chain"+to_string(chainindex)+".mcmc").c_str(), ios::out);
     for (int sou = 1; sou< n_sources + 1; ++sou){
         mcmcout << "Source_" << sou << '\t' << "Log-likelihood" << '\t' << "proportion" << '\t' << "branch_position_derived" << '\t'; 
     }
@@ -580,7 +732,8 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams par
 
     ogzstream mcmcdetail;
 
-    mcmcdetail.open((num+"Trace"+to_string(n_sources)+to_string(chainindex)+".detail.mcmc").c_str(), ios::out);
+    // OLD: mcmcdetail.open((num+"Trace"+to_string(n_sources)+to_string(chainindex)+".detail.mcmc").c_str(), ios::out);
+    mcmcdetail.open((num+"Trace"+to_string(n_sources)+"_chain"+to_string(chainindex)+".detail.mcmc").c_str(), ios::out);
     for (int sou = 1; sou< n_sources + 1; ++sou){
         mcmcdetail << "Source_" << sou << '\t' << "Log-likelihood" << '\t' << "proportion_" << sou << '\t' << "branch_position_derived_" << sou << '\t' << "Move" << '\t'; 
     }
@@ -655,7 +808,9 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams par
 #ifdef DEBUGMCMCPOS2
                         cerr << "Backwards move!" << endl;
 #endif
-                        updatePosition(state_t_1.positions_tree[i], -proposed_position, false);
+                        // [FIX 15] soibean's own symmetric copy (updatePosition is shared with TrailMix and left unchanged)
+                        // OLD: updatePosition(state_t_1.positions_tree[i], -proposed_position, false);
+                        updatePositionSoibean(state_t_1.positions_tree[i], -proposed_position, false, gen);
 #ifdef DEBUGMCMCPOS2
                         cerr<< std::setprecision(14) << "new position on the tree (function1) " << state_t_1.positions_tree[i].pos_branch << endl;
 #endif
@@ -675,7 +830,8 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams par
     #ifdef DEBUGMCMCPOS2
                         cerr << "Forward move!" << endl;
     #endif
-                            updatePosition(state_t_1.positions_tree[i], proposed_position, true);
+                            // OLD: updatePosition(state_t_1.positions_tree[i], proposed_position, true);
+                            updatePositionSoibean(state_t_1.positions_tree[i], proposed_position, true, gen);
     #ifdef DEBUGMCMCPOS2
                         cerr<< std::setprecision(14) << "new position on the tree (function2) " << state_t_1.positions_tree[i].pos_branch << endl;
     #endif
@@ -690,8 +846,8 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams par
     //                 }
     //             }
                 if (state_t_1.positions_tree[i].pos_branch == 1.0){
-                    state_t_1.positions_tree[i].pos_branch == 0.99999999;
-                    //cerr << "The tree position is shit" << endl;
+                    // OLD: state_t_1.positions_tree[i].pos_branch == 0.99999999;   (a comparison, did nothing)
+                    state_t_1.positions_tree[i].pos_branch = 0.99999999;
                 }
                 //cerr <<"child in loop "<< state_t_1.positions_tree[i].pos->longname << endl;
                 //cerr <<"parent in loop "<< state_t_1.positions_tree[i].pos->parent->longname << endl;
@@ -701,13 +857,21 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams par
         std::vector<double> tmp_theta;
         for (auto& p : state_t_1.positions_tree) {
             tmp_theta.emplace_back(p.theta);
-            
+
         }
 
 
-        
-     
-        tmp_theta = sample_normal(tmp_theta, 0.01);
+
+
+        // [FIX 15] sample_normal (shared with TrailMix) drew every proportion from a normal truncated to [0,1] around its current
+        // value and then renormalised: not symmetric, and there was no Hastings correction. sample_proportions_soibean moves
+        // mass d ~ N(0, 0.1) between two randomly chosen sources and leaves the proportions unchanged if that would leave
+        // [0,1]. That proposal is symmetric and stays on the simplex, so with the flat prior the acceptance ratio is just the
+        // likelihood ratio. Not proposed at iteration 0 (the starting proportions are used as they are).
+        // OLD: tmp_theta = sample_normal(tmp_theta, 0.01);
+        if (iteration != 0) {
+            tmp_theta = sample_proportions_soibean(tmp_theta, 0.1, gen);
+        }
         for (int idx = 0; idx < current_positions.size(); ++idx) {
             state_t_1.positions_tree[idx].theta = tmp_theta[idx];
             //generateNumbers(state_t_1.positions_tree[idx].pos_branch);
@@ -767,9 +931,9 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams par
             if (pathNames.size() == 1)
             {
                 int counter = 0;
-                if (state_t_1.positions_tree[0].pos_branch == 1.0){
-                    state_t_1.positions_tree[0].pos_branch == 0.9999999999;
-                }
+                // OLD: if (state_t_1.positions_tree[0].pos_branch == 1.0){ state_t_1.positions_tree[0].pos_branch == 0.9999999999; }
+                // (a comparison that did nothing; inside this parallel loop an assignment would be a data race. The position is
+                //  clamped once, after the move, before this loop.)
                 // getting the proportion of t:
                 double t = 0.0;
                 t = state_t_1.positions_tree[0].pos->dist;
@@ -928,9 +1092,8 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams par
                     }
                     double t1 = state_t_1.positions_tree[y].pos_branch * t;
                     double t2 = t - t1;
-                    if (state_t_1.positions_tree[y].pos_branch == 1.0){
-                        state_t_1.positions_tree[y].pos_branch == 0.99999;
-                    }
+                    // OLD: if (state_t_1.positions_tree[y].pos_branch == 1.0){ state_t_1.positions_tree[y].pos_branch == 0.99999; }
+                    // (no-op comparison; clamped once before this parallel loop instead)
                     //#pragma omp parallel for num_threads(15) private(read)
                     for (int basevec = 0; basevec < read->detailMap[pathNames[y]].size(); ++basevec){
 
@@ -1210,8 +1373,15 @@ long double MCMC::get_proposal_likelihood(const vector <long double> &proposal_v
     	int vec_len = total_f_list.size()/2;
         double frac = total_f_list.at(j+1);
         double total_frac = 0.0;
+        // [EUKA FIX] `(1/334)` was integer division (= 0), which dropped the "read not from this clade" term, so a single
+        // read with clade_like == 0 (MQ 0) made every proposal log(0). 334 was (roughly) the number of clades in
+        // euka_db.clade (335 entries); use the actual number of clades in the database, in floating point, and clamp.
+        const long double n_db_clades = std::max<long double>(1.0L, (long double)(clade_vec->size() / 6));
+        const long double not_from_clade_prob = 1.0L / n_db_clades;
     	for (int k = 1; k<clade_vec->at(total_f_list.at(j)*6+1)->clade_like.size(); k++){
-		total_frac += log(((frac * clade_vec->at(total_f_list.at(j)*6+1)->clade_like.at(k)) + (clade_vec->at(total_f_list.at(j)*6+1)->clade_not_like.at(k)  * (1/334))));
+		// OLD: total_frac += log(((frac * clade_like) + (clade_not_like  * (1/334))));
+		const long double read_lik = (frac * clade_vec->at(total_f_list.at(j)*6+1)->clade_like.at(k)) + (clade_vec->at(total_f_list.at(j)*6+1)->clade_not_like.at(k) * not_from_clade_prob);
+		total_frac += logl(std::max<long double>(read_lik, 1e-300L));
     		//total_frac += log((frac * clade_vec->at(total_f_list.at(j)*6+1)->clade_like.at(k)) + (clade_vec->at(total_f_list.at(j)*6+1)->clade_not_like.at(k)/ vec_len));
 #ifdef DEBUGGENERATEVEC
     		cerr << "total_frac " << total_frac << endl;
@@ -1243,22 +1413,43 @@ vector<long double > MCMC::run(int iter, int burnin, double tol, const vector<lo
 	//vector <long double> current_best = {0.0909090909,0.0909090909, 0.0909090909, 0.0909090909, 0.0909090909,0.0909090909,0.0909090909,0.0909090909,0.0909090909,0.0909090909,0.0909090909};
 	vector <long double> proposal_vec;
 
-    long double current_log_likelihood = -9999999;
+    // [EUKA FIX] Proper Metropolis-Hastings:
+    //  - the chain starts at init_vec with ITS log-likelihood (was a constant -9999999);
+    //  - burn-in iterations also accept/reject (they used to `continue` before the accept step, so the chain never moved);
+    //  - after burn-in the CURRENT state is recorded every iteration, accepted or not (the PROPOSALS used to be recorded);
+    //  - Hastings term for the proposal x' = softmax(log x + N(0, alpha^2)): it is a symmetric Gaussian random walk in
+    //    additive-log-ratio coordinates, and |d alr / d x| = 1/prod(x), so q(x|x')/q(x'|x) = prod(x')/prod(x). With it the
+    //    target is the likelihood times a flat (Dirichlet(1)) prior on the simplex.
+    //  - the stack VLA `mcmc_moves move[iter]` is replaced by a vector (large --iter overflowed the stack).
+    if (iter <= burnin) {
+        throw std::runtime_error("[euka] Error, --iter (" + to_string(iter) + ") must be larger than --burnin (" + to_string(burnin) + ")");
+    }
+    if (init_vec.empty()) {
+        throw std::runtime_error("[euka] Error, MCMC called without any detected taxa");
+    }
+
+    auto sum_log = [](const vector<long double> &v) {
+        long double s = 0.0L;
+        for (const long double x : v) { s += logl(std::max<long double>(x, 1e-300L)); }
+        return s;
+    };
+
+    // OLD: long double current_log_likelihood = -9999999;
+    long double current_log_likelihood = mcmc.get_proposal_likelihood(current_best, clade_vec, clade_list_id);
+    long double current_sum_log = sum_log(current_best);
     double acceptance_prob = 0;
     double u=0;
     std::random_device rd;
     std::mt19937 gen(rd());
+    std::uniform_real_distribution<> dis(0, 1);
 
-    struct mcmc_moves{
-    	long double log_like;
-    	vector <long double> abund_vec;
-    };
 #ifdef DEBUGGENERATEVEC
     ofstream outputFile("proposal_log_likelihood.txt", ios::trunc);
     outputFile << "-1" << "\t" << current_log_likelihood << '\t' << current_best[0] << '\t' << current_best[1] << endl;
 #endif
-    mcmc_moves move[iter];
-    int no = 0;
+    // OLD: mcmc_moves move[iter];   (stack VLA; stored proposals)
+    vector<vector<long double>> samples;   // current state of every post-burn-in iteration
+    samples.reserve(iter - burnin);
 
     cerr << "Computing MCMC:" << endl;
 	for (int iteration = 0; iteration<iter; iteration++){
@@ -1267,37 +1458,27 @@ vector<long double > MCMC::run(int iter, int burnin, double tol, const vector<lo
 
 		proposal_vec = mcmc.generate_proposal(current_best, 0.1, false);
         long double proposal_log_likelihood = mcmc.get_proposal_likelihood(proposal_vec, clade_vec, clade_list_id);
+        const long double proposal_sum_log = sum_log(proposal_vec);
 
-       // we are not adding proposal vectors to the struct before after the burin in period
-		if (iteration > burnin){
-
-        move[iteration].log_like = proposal_log_likelihood;
-        move[iteration].abund_vec = proposal_vec;
-         
-    	}
-        else{
-
-        	continue; 
-        }
-
-        
+        // OLD: if (iteration > burnin){ move[iteration] = proposal } else { continue; }
 
 #ifdef DEBUGGENERATEVEC
         outputFile << iteration << '\t' << proposal_log_likelihood << '\t' << proposal_vec[0] << '\t' << proposal_vec[1] <<'\t' << proposal_vec[2] << '\t' << proposal_vec[3] <<'\t' << '\t' << proposal_vec[4] << '\t' << proposal_vec[5] <<'\t' << '\t' << proposal_vec[6] << '\t' << proposal_vec[7] <<'\t' << '\t' << proposal_vec[8] << '\t' << proposal_vec[9] <<'\t' << '\t' << proposal_vec[10] << '\t';
 
         cerr << "proposal_log_likelihood " << proposal_log_likelihood << endl; 
 #endif
-        acceptance_prob = min((long double)(1.0), expl(proposal_log_likelihood-current_log_likelihood));
+        // OLD: acceptance_prob = min(1, expl(proposal_log_likelihood-current_log_likelihood));
+        acceptance_prob = min((long double)(1.0), expl((proposal_log_likelihood - current_log_likelihood) + (proposal_sum_log - current_sum_log)));
 #ifdef DEBUGGENERATEVEC
-        cerr << "acceptance_prob " << acceptance_prob << endl; 
+        cerr << "acceptance_prob " << acceptance_prob << endl;
 #endif
-        std::uniform_real_distribution<> dis(0, 1);
         u = dis(gen);
 #ifdef DEBUGGENERATEVEC
         cerr << u << endl;
         //proposal_log_likelihood > current_log_likelihood
 #endif
-        if (u <= acceptance_prob || iteration == 0) {
+        // OLD: if (u <= acceptance_prob || iteration == 0) {
+        if (u < acceptance_prob) {
 #ifdef DEBUGGENERATEVEC
         	outputFile << "accept" << endl;
 #endif 
@@ -1306,20 +1487,23 @@ vector<long double > MCMC::run(int iter, int burnin, double tol, const vector<lo
             cerr << "Proposal log likelihood: " << proposal_log_likelihood << endl;
 #endif
             current_log_likelihood = proposal_log_likelihood;
+            current_sum_log = proposal_sum_log;
             current_best = proposal_vec;
                                                     }
         else {
 #ifdef DEBUGGENERATEVEC
-        	outputFile << "reject" << endl; 
+        	outputFile << "reject" << endl;
 #endif
 #ifdef VERBOSE_MCMC
             cerr << "REJECTING proposal" << endl;
 #endif
-            current_best = current_best;
              }
 #ifdef VERBOSE_MCMC
         cerr << "\n\nCurrent log likelihood: " << current_log_likelihood << endl;
 #endif
+        if (iteration >= burnin) {
+            samples.emplace_back(current_best);
+        }
 	}
 	cerr<<endl;
 
@@ -1329,24 +1513,19 @@ vector<long double > MCMC::run(int iter, int burnin, double tol, const vector<lo
 
 
 	
-	int per85 = 0.85 * (iter - burnin); 
-	int per95 = 0.95 * (iter - burnin);
-	long double sums[proposal_vec.size()] = {0.0};
 	vector<long double> posterior_estimate;
-	vector<long double> sorted_clade; 
+	vector<long double> sorted_clade;
 
-	// The posterior mean as well as the confidence intervalls will be calculated per clade (each clade is independent from each other)
-	//We are lọoping through the abundance vector with j
-	// 
-	for (int j=0; j<proposal_vec.size(); j++){
+	// The posterior median as well as the credible intervals are calculated per clade (marginals).
+	// Returned per clade, in this order: median, 15%, 85% (70% interval), 5%, 95% (90% interval) quantiles.
+	for (size_t j=0; j<init_vec.size(); j++){
 
-		for (int i = burnin+1; i<iter; i++){
-			
-			sums[j] += move[i].abund_vec[j];
+		// OLD: for (int i = burnin+1; i<iter; i++){ sorted_clade.emplace_back(move[i].abund_vec[j]); }
+		for (const auto &state : samples){
 #ifdef DEBUGOUTPUT
-			cerr << "before " <<move[i].abund_vec[j] <<endl;  
-#endif		
-			sorted_clade.emplace_back(move[i].abund_vec[j]);
+			cerr << "before " << state[j] <<endl;
+#endif
+			sorted_clade.emplace_back(state[j]);
 
 		}
 		// sorting the struct for highest posterior density intervall (HDI)

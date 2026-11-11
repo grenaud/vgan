@@ -153,7 +153,9 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
 
 
             // reconstructing the graph and the read sequence
-            auto [graph_seq, read_seq, mppg_sizes] = reconstruct_graph_sequence(graph, a.path(), a.sequence());
+            // [EUKA FIX] soft clips / deletion placement are fixed in reconstruct_graph_sequence_fixed (vgan_utils.h)
+            // OLD: auto [graph_seq, read_seq, mppg_sizes] = reconstruct_graph_sequence(graph, a.path(), a.sequence());
+            auto [graph_seq, read_seq, mppg_sizes] = reconstruct_graph_sequence_fixed(graph, a.path(), a.sequence());
 
 
             //// MIKKEL CODE START HERE //////
@@ -211,9 +213,21 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
             const bool isrev = a.path().mapping()[0].position().is_reverse(); //if the fragment is on the reverse strand
             //unsigned int incrementStrand=1;
 
-            if (isrev == true){ // in case of a reversed fragment the counter starts at the last position of the fragment (5' end) and counts backwards
-                n= a.sequence().size()-1;
-            }
+            // [EUKA FIX] graph_seq/read_seq are in read order (5'->3') on BOTH strands (a.sequence() is the read as
+            // sequenced), so n counts from the 5' end for every read. Reverse reads used to start at the 3' end, which
+            // applied the 3' damage rates to the 5' end (same bug as soibean [FIX 2/3]).
+            // OLD: if (isrev == true){ n= a.sequence().size()-1; }
+
+            // [EUKA FIX] the damage table only has entries for fragment lengths MINLENGTHFRAGMENT..MAXLENGTHFRAGMENT
+            // (15..1000); outside that range (possible with -g GAM input) no damage is modelled instead of indexing out of bounds.
+            const bool damage_defined = (Lseq < subDeamDiNuc.size() && subDeamDiNuc[Lseq].size() == Lseq);
+            // [EUKA FIX] base quality is looked up at the READ position n (deletion columns skipped), not at the alignment
+            // column m; a GAM without qualities falls back to Q30.
+            const string &qual = a.quality();
+            auto quality_at = [&qual, &qscore_vec](unsigned int pos) -> int {
+                int q = qual.empty() ? 30 : int(qual[std::min<size_t>(pos, qual.size() - 1)]);
+                return std::clamp(q, 0, int(qscore_vec.size()) - 1);
+            };
 
 
 #ifdef DEBUGDAMAGERATES
@@ -235,8 +249,10 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
                     //This if either base is unresolved, we consider both to be
                 if (graph_seq[m] == 'N' || read_seq[m]== 'N') {
                     // treated as sequencing error
-                   log_lik   = base_freq[read_seq[m]];
-                   log_lik_2 = base_freq[read_seq[m]];
+                   // [EUKA FIX] base_freq is only defined for A,C,G,N,T
+                   const char rb = (read_seq[m] == 'A' || read_seq[m] == 'C' || read_seq[m] == 'G' || read_seq[m] == 'T') ? read_seq[m] : 'N';
+                   log_lik   = base_freq[rb];
+                   log_lik_2 = base_freq[rb];
 
                }
 
@@ -249,7 +265,7 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
                 }
 
                     //the UIPAC unresolved bases, unnecessary but just in case
-                else if (rare_bases[graph_seq[m]] == true || rare_bases[read_seq[m]] == true) {
+                else if (rare_bases[(unsigned char)graph_seq[m]] == true || rare_bases[(unsigned char)read_seq[m]] == true) {
                     log_lik   = log((1-pair_dist)* 0.001);
                         //any rare bases should be treated as a sequencing error
                     log_lik_2 = log(0.001);
@@ -257,11 +273,12 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
                 }
 
                     // Softclips penalty
-                    // Softclips will be penelised by assuming that 75% of the time they are actually a missmatch and 25% of the time they are a match.
-                    // The same ratio will be applyed for model 2.
+                    // Softclips are penalised by treating every third soft-clipped base as a match and the other two as
+                    // mismatches (sequencing errors). Model 2 uses 0.25 per base.
 
                 else if (graph_seq[m] == 'S' || read_seq[m] == 'S') {
-                    int base_quality = a.quality()[m];
+                    // OLD: int base_quality = a.quality()[m];
+                    int base_quality = quality_at(n);
                         //cerr << base_quality << endl;
                         //int base_quality = 10;
 
@@ -283,7 +300,8 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
                 else
                 {
                     // access the base quality for every base of every read. Because it is a const it is initialised before.
-                    int base_quality = a.quality()[m];
+                    // OLD: int base_quality = a.quality()[m];
+                    int base_quality = quality_at(n);
                     // match both the base from the fragment and the sequence in the graph agree
 
 
@@ -337,7 +355,9 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
                     for(int bpd=0;bpd<4;bpd++){
                         //post damage = prob pre damage * damage rate from bpo to bpd
                         for(int bpo=0;bpo<4;bpo++){
-                            probBasePostDamage[bpd]+=probBasePreDamage[bpo]*subDeamDiNuc[Lseq][n].p[bpo][bpd];
+                            // [EUKA FIX] no damage table for this length -> identity (no damage)
+                            const double pdeam = damage_defined ? subDeamDiNuc[Lseq][std::min(n, Lseq - 1)].p[bpo][bpd] : (bpo == bpd ? 1.0 : 0.0);
+                            probBasePostDamage[bpd]+=probBasePreDamage[bpo]*pdeam;
 #ifdef DEBUGDAMAGE2
                             cerr << probBasePreDamage[bpo]<<"," << subDeamDiNuc[Lseq][n].p[bpo][bpd] << "," << probBasePostDamage[bpd]<< endl;
 #endif
@@ -454,10 +474,9 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
                 cerr<<a.name()<<","<<(in_clade_lik - not_in_clade_lik)<< "," << clade_vec->at(c_n*6 +1)->name <<endl; 
 #endif
 
-                if(read_seq[m] != '-' && isrev == false){
+                // OLD: if(read_seq[m] != '-' && isrev == false){ n++; } else if (read_seq[m] != '-' && isrev == true){ n--; }
+                if(read_seq[m] != '-'){
                     n++;
-                } else if (read_seq[m] != '-' && isrev == true){
-                    n--;
                 }
 
 
@@ -488,8 +507,10 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
             double map_q = (1- get_p_incorrectly_mapped(a.mapping_quality())); //get_p_incorrectly_mapped is taken from Haplocart but also stored in miscfunc.h
             
             // saving the probability of each read coming from the clade and not coming from that clade.
-            clade_vec->at(c_n*6+1)->clade_like.emplace_back(map_q * exp((in_clade_lik) - oplusInitnatl(in_clade_lik, not_in_clade_lik)));
-            clade_vec->at(c_n*6+1)->clade_not_like.emplace_back(1 - (map_q *(exp((in_clade_lik) - oplusInitnatl(in_clade_lik, not_in_clade_lik)))));
+            // [EUKA FIX] only for reads that pass the MQ/likelihood filters below (same reads as Number_of_reads);
+            // every mapped read used to enter the MCMC likelihood.
+            // OLD: clade_vec->at(c_n*6+1)->clade_like.emplace_back(...); clade_vec->at(c_n*6+1)->clade_not_like.emplace_back(...);
+            const double p_read_in_clade = map_q * exp((in_clade_lik) - oplusInitnatl(in_clade_lik, not_in_clade_lik));
     
 
 
@@ -505,7 +526,8 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
                 ((in_clade_lik) - (not_in_clade_lik) > 1) && //if the likelihood of the in-clade model is greater than the random alignment one
                 
                 //cout << clade_vec->at(c_n*6 + 1)->name << '\t' << a.mapping_quality() << endl; 
-                (a.mapping_quality() > MINIMUMMQ) //&&                   //AND the mapping quality is greater than 29
+                // [EUKA FIX] --minMQ is a minimum (inclusive); OLD: (a.mapping_quality() > MINIMUMMQ)
+                (a.mapping_quality() >= (int)MINIMUMMQ) //&&                   //AND the mapping quality is at least --minMQ (default 29)
                 //(entropy_score > ENTROPY_SCORE_THRESHOLD) 
                 
 
@@ -513,6 +535,8 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
 		    //cout << clade_vec->at(c_n*6 + 1)->name << '\t' << a.mapping_quality() << endl;
                     //cerr << a.name() << ",PASS"<< "\t" <<((in_clade_lik) - (not_in_clade_lik))<<endl;
                     clade_vec->at(c_n*6 +1)->count++;
+                    clade_vec->at(c_n*6+1)->clade_like.emplace_back(p_read_in_clade);
+                    clade_vec->at(c_n*6+1)->clade_not_like.emplace_back(1 - p_read_in_clade);
                     clade_vec->at(c_n*6+1)->inSize.emplace_back(a.sequence().size());
                     clade_vec->at(c_n*6+1)->nameStorage.emplace_back(a.name());
 

@@ -451,10 +451,15 @@ if (length(args) != 2) {
   stop("Rscript soibeanPlots.R tree_file input_file")
 }
 
-result_pos <- regexpr("Result", input_file)
-number_start_pos <- result_pos + attr(result_pos, "match.length")
-number <- substr(input_file, number_start_pos, number_start_pos)
-number_as_integer <- as.integer(number)
+# k from "<prefix>Result<k>_chain<N>.mcmc" (also accepts the old "<prefix>Result<k><N>.mcmc", single-digit k)
+k_match <- regmatches(basename(input_file), regexec("Result(\\d+)_chain\\d+", basename(input_file)))[[1]]
+if (length(k_match) == 2) {
+  number_as_integer <- as.integer(k_match[2])
+} else {
+  result_pos <- regexpr("Result", input_file)
+  number_start_pos <- result_pos + attr(result_pos, "match.length")
+  number_as_integer <- as.integer(substr(input_file, number_start_pos, number_start_pos))
+}
 
 # Print the result
 

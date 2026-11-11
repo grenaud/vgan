@@ -2,6 +2,7 @@
 #include "forward_declarations.h"
 #include "Clade.h"
 #include <map>
+#include <random>
 #include <Eigen/Dense>
 //#include <nlopt.hpp>
 #include <boost/math/special_functions/digamma.hpp>
@@ -94,6 +95,9 @@ public:
                              const vector<vector<string>> &nodepaths, string num, shared_ptr<Trailmix_struct> &dta, bool running_trailmix, int chain);
 
     void updatePosition(PosTree &current_position, double move_distance, bool move_forward);
+    // soibean-only, symmetric versions of updatePosition / sample_normal (MCMC.cpp, used by soibean's run_tree_proportion)
+    void updatePositionSoibean(PosTree &current_position, double move_distance, bool move_forward, std::mt19937 &gen);
+    std::vector<double> sample_proportions_soibean(const std::vector<double>& x, double sd, std::mt19937 &gen);
     //double moveBackward(PosTree &current_position, double move_distance_abs);
     //double moveForward(PosTree &current_position, double move_distance_abs);
     //void checkPositionErrors(const PosTree &current_position, double move_distance);

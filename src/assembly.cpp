@@ -2,6 +2,12 @@
 #include "soibean.h"
 #include <omp.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <cerrno>
+#include <cstring>
+#include <cctype>
+#include <unordered_set>
+#include <limits>
 #include <vg/io/stream.hpp>
 #include <vg/io/vpkg.hpp>
 #include <vg/vg.pb.h>
@@ -64,31 +70,41 @@ string assembly::usage() const {
         
         "Options:\n" +
         //"  --print                     Prints available references paths names\n" +
-        "  --keelime_dir <directory>   Specify the directory containing the soibean files\n" +
+        "  --keelime_dir <directory>   Specify the directory containing the keelime graph files (<dbprefix>.og/.gbwt/.giraffe.gbz/.dist/.min)\n" +
         "  --dbprefix <prefix>         Specify the prefix for the database files\n" +
+        "  --clade <file>              Clade file listing the taxon node ranges (default: <keelime_dir>/keelime_db.clade)\n" +
         "  -o [STR]                    Output file prefix (default: keeOut) "+"\n"+
         "  -fq1 <filename>             Specify the input FASTQ file (single-end or first pair)\n" +
         "  -fq2 <filename>             Specify the input FASTQ file (second pair)\n" +
+        "  -i                          Interleaved paired-end input in -fq1\n" +
         "  -g <filename>               Specify the input GAM file (SAFARI output)\n" +
         "  -M [STR]                    Alternative minimizer prefix input\n"+
         "  -t <threads>                Specify the number of threads to use (default: 1)\n" +
         "  -z <directory>              Specify the temporary directory for intermediate files (default: /tmp/)\n" +
         "  -p [STR]                    Specify the name of the reference path\n" +
-        
+        "  --verbose                   Print per-position and per-contig diagnostics to stderr\n" +
+
         "Assembly parameters:"+"\n"+
         "  --mode [STR]                normal: positions with contradicting base counts will be resolved by a 65% majority rule (failing positions will be masked) (default mode).\n"+
         "                              reckless: positions with contradicting base counts will be resolved by majority rule (equal base counts for one position will be masked).\n"+
         "                              strict: positions with contradicting base counts will be resolved by a 90% majority rule (failing positions will be masked).\n"+
 		"\n"+
 		"  -c  [INT]                   Minimum number of bases covering a position in the consensus genome (default: 1).\n"+
-        "  -mL [INT]                   Minimum length for overlap between contigs (default: 10)\n"+
-        "  -mS [INT]                   Minimum score for the overlap between contigs (default: 15)\n"+
-        "  -uR [BOOL]                  Boolean for unknown reference sequence (no N bridges over uncovered bases/ unknown node IDs) (default false)\n"+
-        "  -uC [BOOL]                  Boolean to add all assembled contigs to the consensus fasta without a nodeID assignment (default: false).\n"+
+        "  -mL [INT]                   Minimum overlap length between reads and in the final contig merge (default: 10)\n"+
+        "  -mS [INT]                   Minimum overlap score between reads and between contigs (default: 15)\n"+
+        "  -uR [true|false]            Unknown reference sequence: no N bridges over uncovered bases/ unknown node IDs; contigs are separated by a single N (default: false; '-uR' alone means true)\n"+
+        "  -uC [true|false]            Add all assembled contigs to the consensus fasta without a nodeID assignment (default: false; '-uC' alone means true).\n"+
+        "  -mM [true|false]            Experimental: also join reads sharing a graph depth (not only a node ID) (default: false)\n"+
        
         "Damage options:"+"\n"+
         "  --deam5p [.prof]            5p deamination frequency for eukaryotic species (default: no damage)"+"\n"+
         "  --deam3p [.prof]            3p deamination frequency for eukaryotic species (default: no damage)"+"\n"+
+        "\n"+
+        "Outputs (PREFIX = -o):\n"+
+        "  PREFIXContig.fa.gz          Assembled contigs\n"+
+        "  PREFIXConsensus.fa.gz       Consensus on the -p reference path (80 columns per line; deletion columns removed)\n"+
+        "  PREFIXCountMatrix.tsv       Base counts (A,C,G,T,-) per consensus position\n"+
+        "  PREFIXProbabilityMatrix.tsv Per-position base probabilities per consensus position\n"+
 
         
         "\n"+
@@ -121,49 +137,109 @@ void assemblySetup() {
 ////////////// Assembly function storage - temporary ///////////////////////////
 
 void assembly::reindex_odgi_graph(bdsg::HashGraph& graph, GraphData& new_graph_data, int startNode, int endNode) {
-    std::queue<std::pair<bdsg::handle_t, uint64_t>> bfs_queue;  // Queue of pairs of handle and current depth
-    std::unordered_map<bdsg::handle_t, uint64_t> visited_depths;  // Maps handles to their max depth encountered
+    // Assigns every node reachable from startNode its longest-path depth (in nodes, start = 1), not expanding past
+    // endNode. The old version re-queued a node whenever a deeper path reached it, which never terminates on a
+    // graph with a cycle. Now: (1) collect the reachable handles once (visited set), (2) longest-path depths by
+    // Kahn's topological order on that set, (3) nodes Kahn cannot reach because they sit in or behind a cycle
+    // keep max(partial longest depth, BFS depth). Every handle is processed a bounded number of times.
+    if (!graph.has_node(startNode)) {
+        throw std::runtime_error("[keelime] Start node " + std::to_string(startNode) + " for depth assignment is not in the graph.");
+    }
+    const bool haveEnd = graph.has_node(endNode);
+    if (!haveEnd) {
+        std::cerr << "[keelime] Warning: end node " << endNode << " is not in the graph; assigning depths to every node reachable from " << startNode << "." << std::endl;
+    }
+    const bdsg::handle_t start_handle = graph.get_handle(startNode);
 
-    bdsg::handle_t start_handle = graph.get_handle(startNode);
-    bdsg::handle_t end_handle = graph.get_handle(endNode);
-
-    bfs_queue.push({start_handle, 1});  // Start with depth 1 for the starting node
-    visited_depths[start_handle] = 1;
-
+    // (1) BFS over reachable handles; bfs_depth = shortest hop count
+    std::unordered_map<bdsg::handle_t, uint64_t> bfs_depth;
+    std::vector<bdsg::handle_t> reachable;
+    std::queue<bdsg::handle_t> bfs_queue;
+    bfs_queue.push(start_handle);
+    bfs_depth[start_handle] = 1;
     while (!bfs_queue.empty()) {
-        auto [current_handle, current_depth] = bfs_queue.front();
+        const bdsg::handle_t h = bfs_queue.front();
         bfs_queue.pop();
-
-        uint64_t current_id = graph.get_id(current_handle);
-        
-        // Update the node_depths map with the maximum depth found so far
-        if (new_graph_data.node_depths.find(current_id) == new_graph_data.node_depths.end() ||
-            new_graph_data.node_depths[current_id] < current_depth) {
-            new_graph_data.node_depths[current_id] = current_depth;
+        reachable.push_back(h);
+        if (haveEnd && graph.get_id(h) == endNode) {
+            continue; // do not expand past the end node
         }
-
-        // Check if the current node is the end node
-        if (current_handle == end_handle) {
-            std::cerr << "End node " << endNode << " reached at depth " << current_depth << ". Terminating BFS." << std::endl;
-            break;
-        }
-
-        // Process all edges leading from the current node
-        graph.follow_edges(current_handle, false, [&](const bdsg::handle_t& next_handle) {
-            if (visited_depths.find(next_handle) == visited_depths.end() || visited_depths[next_handle] < current_depth + 1) {
-                bfs_queue.push({next_handle, current_depth + 1});
-                visited_depths[next_handle] = current_depth + 1;  // Update the depth for this handle
+        graph.follow_edges(h, false, [&](const bdsg::handle_t& next) {
+            if (bfs_depth.find(next) == bfs_depth.end()) {
+                bfs_depth[next] = bfs_depth[h] + 1;
+                bfs_queue.push(next);
             }
         });
+    }
+
+    // (2) in-degrees restricted to the reachable set, then Kahn's longest path
+    std::unordered_map<bdsg::handle_t, uint64_t> indeg;
+    std::unordered_map<bdsg::handle_t, uint64_t> longest;
+    for (const auto& h : reachable) {
+        indeg.emplace(h, 0);
+        longest.emplace(h, 0);
+    }
+    for (const auto& h : reachable) {
+        if (haveEnd && graph.get_id(h) == endNode) continue;
+        graph.follow_edges(h, false, [&](const bdsg::handle_t& next) {
+            auto it = indeg.find(next);
+            if (it != indeg.end()) it->second++;
+        });
+    }
+    std::queue<bdsg::handle_t> kahn;
+    for (const auto& h : reachable) {
+        if (indeg[h] == 0) { longest[h] = bfs_depth[h]; kahn.push(h); }
+    }
+    std::unordered_set<bdsg::handle_t> done;
+    while (!kahn.empty()) {
+        const bdsg::handle_t h = kahn.front();
+        kahn.pop();
+        done.insert(h);
+        if (haveEnd && graph.get_id(h) == endNode) continue;
+        graph.follow_edges(h, false, [&](const bdsg::handle_t& next) {
+            auto it = indeg.find(next);
+            if (it == indeg.end()) return;
+            longest[next] = std::max(longest[next], longest[h] + 1);
+            if (--(it->second) == 0) kahn.push(next);
+        });
+    }
+    size_t inCycles = 0;
+    for (const auto& h : reachable) {
+        uint64_t depth = longest[h];
+        if (done.find(h) == done.end()) {
+            ++inCycles;
+            depth = std::max(depth, bfs_depth[h]);
+        }
+        const uint64_t id = graph.get_id(h);
+        auto it = new_graph_data.node_depths.find(id);
+        if (it == new_graph_data.node_depths.end() || it->second < depth) {
+            new_graph_data.node_depths[id] = depth;
+        }
+    }
+    if (inCycles > 0) {
+        std::cerr << "[keelime] Warning: " << inCycles << " reachable node sides lie in or behind a cycle; their depth is approximate." << std::endl;
     }
 
     std::cerr << "Depth assignment complete. Total nodes processed: " << new_graph_data.node_depths.size() << std::endl;
 }
 
 
-void assembly::writeContigsToFasta(const std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, pair<bool, int>>>& contigs, const std::string& filename) {
+// Writes `seq` to an open gzFile wrapped at FASTA_LINE_WIDTH columns. Returns false on a write error.
+static bool gzWriteWrapped(gzFile f, const std::string& seq) {
+    const size_t FASTA_LINE_WIDTH = 80;
+    for (size_t pos = 0; pos < seq.size(); pos += FASTA_LINE_WIDTH) {
+        const std::string line = seq.substr(pos, FASTA_LINE_WIDTH) + "\n";
+        if (gzwrite(f, line.data(), static_cast<unsigned>(line.size())) <= 0) return false;
+    }
+    if (seq.empty()) {
+        if (gzputs(f, "\n") < 0) return false;
+    }
+    return true;
+}
+
+void assembly::writeContigsToFasta(const std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, pair<bool, int>>>& contigs, const std::string& filename, const std::string& namePrefix) {
     gzFile fastaFile = gzopen((filename + ".gz").c_str(), "wb");
-    
+
     if (!fastaFile) {
         std::cerr << "Error opening file " << filename << ".gz" << std::endl;
         perror("Additional error info");  // Print system error message
@@ -171,66 +247,33 @@ void assembly::writeContigsToFasta(const std::vector<std::tuple<std::string, std
     }
 
     for (size_t i = 0; i < contigs.size(); ++i) {
-        const auto& contig = contigs[i];
-        const std::string& sequence = std::get<0>(contig);
-
-        // Debugging output for header writing attempt
-        //std::cerr << "Attempting to write header for contig " << i + 1 << std::endl;
-        int headerResult = gzprintf(fastaFile, ">contig_%zu\n", i + 1);
-        if (headerResult <= 0) {
+        const std::string& sequence = std::get<0>(contigs[i]);
+        const std::string header = ">" + namePrefix + "_contig_" + std::to_string(i + 1) + "\n";
+        if (gzputs(fastaFile, header.c_str()) < 0 || !gzWriteWrapped(fastaFile, sequence)) {
             int err;
-            const char* headerErrorMsg = gzerror(fastaFile, &err);
-            std::cerr << "Failed to write header for contig " << i + 1 << ": " << headerErrorMsg << std::endl;
-            continue; // Skip writing sequence if header fails
-        }
-
-        // Writing the sequence in chunks
-        const size_t CHUNK_SIZE = 1024;  // Adjust as needed
-        for (size_t pos = 0; pos < sequence.length(); pos += CHUNK_SIZE) {
-            size_t end = std::min(pos + CHUNK_SIZE, sequence.length());
-            int sequenceResult = gzprintf(fastaFile, "%s", sequence.substr(pos, end - pos).c_str());
-            if (sequenceResult <= 0) {
-                int err;
-                const char* sequenceErrorMsg = gzerror(fastaFile, &err);
-                std::cerr << "Failed to write sequence chunk starting at " << pos << " for contig " << i + 1 << ": " << sequenceErrorMsg << std::endl;
-                break;  // Exit the loop on failure
-            }
-        }
-        gzprintf(fastaFile, "\n");  // Write a newline after the whole sequence
-
-        // Flush after each contig to ensure data is written to the file system
-        if (gzflush(fastaFile, Z_SYNC_FLUSH) != Z_OK) {
-            std::cerr << "Failed to flush gzip buffer after writing contig " << i + 1 << std::endl;
+            std::cerr << "Failed to write contig " << i + 1 << " to " << filename << ".gz: " << gzerror(fastaFile, &err) << std::endl;
+            break;
         }
     }
-    
-    // Close the file
+
     if (gzclose(fastaFile) != Z_OK) {
         std::cerr << "Failed to close file properly " << filename << ".gz" << std::endl;
     }
 }
 
-void assembly::saveToFastaGz(const std::string& fasta, const std::string& filename) {
+void assembly::saveToFastaGz(const std::string& fasta, const std::string& filename, const std::string& header) {
     gzFile gzFastaFile = gzopen((filename + ".gz").c_str(), "wb");
     if (!gzFastaFile) {
         std::cerr << "Error opening file " << filename << ".gz" << std::endl;
         return;
     }
-    // Adding a header line for the FASTA sequence
-    std::string header = ">Consensus\n"; // Ensure there is a newline after the header
-    if (gzputs(gzFastaFile, header.c_str()) < 0) {
-        std::cerr << "Error writing header to file " << filename << ".gz" << std::endl;
-    }
-    
-    if (gzputs(gzFastaFile, fasta.c_str()) < 0) {
+    const std::string headerLine = ">" + header + "\n";
+    if (gzputs(gzFastaFile, headerLine.c_str()) < 0 || !gzWriteWrapped(gzFastaFile, fasta)) {
         std::cerr << "Error writing to file " << filename << ".gz" << std::endl;
     }
-    if (gzputs(gzFastaFile, "\n") < 0) {
-        std::cerr << "Error writing newline to file " << filename << ".gz" << std::endl;
+    if (gzclose(gzFastaFile) != Z_OK) {
+        std::cerr << "Failed to close file properly " << filename << ".gz" << std::endl;
     }
-
-    gzclose(gzFastaFile);
-    //std::cout << "FASTA written to " << filename << ".gz" << std::endl;
 }
 
 bool assembly::compareByFirstNodeID(const frags& a, const frags& b, const GraphData& graphData) {
@@ -312,9 +355,14 @@ std::string assembly::reverse_complement(const std::string& dna) {
             case 'S': result += 'S'; break;
             case '-': result += '-'; break;
             case 'N': result += 'N'; break;
-            default:  // In case of an invalid character
-                std::cerr << "Invalid DNA base encountered: " << *it << std::endl;
-                return "";
+            case 'a': result += 'T'; break;
+            case 't': result += 'A'; break;
+            case 'c': result += 'G'; break;
+            case 'g': result += 'C'; break;
+            default:  // IUPAC ambiguity codes / anything else: keep the length (the old code returned "",
+                      // which left graphSeq/sequence of different lengths and was then indexed out of bounds)
+                result += 'N';
+                break;
         }
     }
     return result;
@@ -674,12 +722,13 @@ void assembly::find_overlaps(const std::vector<frags>& reads, int min_overlap_le
 			
 			
 
-            OverlapResult results1 = get_overlap_length_and_score(reads[pair.first].rymer_sequence, reads[j].rymer_sequence, min_overlap_length, lenMin);
-            OverlapResult results2 = get_overlap_length_and_score(reads[j].rymer_sequence, reads[pair.first].rymer_sequence, min_overlap_length, lenMin);
+            // 4th argument is the minimum SCORE (-mS); it used to be lenMin (-mL), so -mS below -mL had no effect
+            OverlapResult results1 = get_overlap_length_and_score(reads[pair.first].rymer_sequence, reads[j].rymer_sequence, min_overlap_length, min_score);
+            OverlapResult results2 = get_overlap_length_and_score(reads[j].rymer_sequence, reads[pair.first].rymer_sequence, min_overlap_length, min_score);
 			
 			if(!specifiedDeam){
-                results1 = get_overlap_length_and_score(reads[pair.first].sequence, reads[j].sequence, min_overlap_length, lenMin);
-                results2 = get_overlap_length_and_score(reads[j].sequence, reads[pair.first].sequence, min_overlap_length, lenMin);
+                results1 = get_overlap_length_and_score(reads[pair.first].sequence, reads[j].sequence, min_overlap_length, min_score);
+                results2 = get_overlap_length_and_score(reads[j].sequence, reads[pair.first].sequence, min_overlap_length, min_score);
 			}
 
             bool endOfFirstInSecond = std::find(reads[j].nodeIDs.begin(), reads[j].nodeIDs.end(), reads[pair.first].nodeIDs.back()) != reads[j].nodeIDs.end();
@@ -834,6 +883,9 @@ void assembly::updateScoringMatrix(
         }
 
         // Assuming probReadPostDamage is aligned with newSeq and has the same length
+        if (start2 < 0 || static_cast<size_t>(start2) + i >= probReadPostDamage.size()) {
+            continue; // newSeq is not the tail of this read: nothing valid to copy
+        }
         const std::array<double, 5>& probabilities = probReadPostDamage[start2 + i];
 
 #ifdef DEBUGDAM
@@ -974,7 +1026,7 @@ void assembly::updateCountMatrix(std::vector<std::unordered_map<char, int>>& cou
             std::cerr << "Incorrect sizing of the overlap region, count matrix could be wrong" << std::endl;
         }
 
-        for (size_t i = 0; i < contig.size(); ++i) {
+        for (size_t i = 0; i < contig.size() && i < countsRead.size(); ++i) { // bound by the read's length too
             size_t matrixIndex = matrixStart + i;
             if (matrixIndex >= countMatrix.size()) {
                 std::cerr << "Warning: matrixIndex " << matrixIndex
@@ -1171,7 +1223,7 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
                 }
 
                 if(minimeta){
-                    cerr << "We are entering mini meta mode ..." << endl;
+                    if (verbose_) cerr << "We are entering mini meta mode ..." << endl;
                     
                     for (const auto& nodeID : nodeIDs) {
                         nodeIDDepths.push_back(new_graph_data.get_depth_by_node_id(nodeID));
@@ -1206,7 +1258,7 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
                     pos_in_i = std::find(nodeIDs.begin(), nodeIDs.end(), first_common_id) - nodeIDs.begin();
                     pos_in_j = std::find(reads[neighbor].nodeIDs.begin(), reads[neighbor].nodeIDs.end(), first_common_id) - reads[neighbor].nodeIDs.begin();
                 }else if(!hasCommonNodeID && hasCommonDepth){
-                    cerr << "Overlaps are searched based on node depth." << endl;
+                    if (verbose_) cerr << "Overlaps are searched based on node depth." << endl;
                     first_common_id = matchingDepths.front();
                     pos_in_i = std::find(nodeIDDepths.begin(), nodeIDDepths.end(), first_common_id) - nodeIDDepths.begin();
                     pos_in_j = std::find(neighborDepths.begin(), neighborDepths.end(), first_common_id) - neighborDepths.begin();
@@ -1243,6 +1295,7 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 						std::string oldContig = contig;
 						
 						auto oldCountMatrix = countMatrix;
+						const std::vector<int> oldNodeIDs = nodeIDs; // keep the old contig's node IDs (they used to be dropped)
 						 // Replace contig with the read since contig is a subset of the read
                         contig = reads[neighbor].sequence;
                         RYcontig = reads[neighbor].rymer_sequence;
@@ -1278,8 +1331,8 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
                             std::cerr << "Warning: Could not find alignment position for subset contig " << oldContig << ".\n";
 #endif
                         }
-                        // Insert only new node IDs
-                        for (const auto& id : reads[neighbor].nodeIDs) {
+                        // Insert only new node IDs (from the replaced contig; nodeIDs already holds the read's)
+                        for (const auto& id : oldNodeIDs) {
                             if (std::find(nodeIDs.begin(), nodeIDs.end(), id) == nodeIDs.end()) {
                                 nodeIDs.push_back(id);
                             }
@@ -1381,17 +1434,24 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
                     }
 
                    // Check if all bases in the overlap region match with the specified conditions
+                    // best_overlap2 = overlap of the READ's suffix with the CONTIG's prefix, so compare
+                    // read[R-L+i] with contig[i] (the old code compared the contig's suffix with the read's prefix).
                     bool ryMatch = true;
-                    for (size_t i = 0; i < best_overlap2.length; ++i) {
-                        if (i < 5 || i >= best_overlap2.length - 5) { // First and last 5 bases
-                            if (!isRYMatch(contig[contig.size() - best_overlap2.length + i], reads[neighbor].sequence[i])) {
+                    const size_t L2 = static_cast<size_t>(best_overlap2.length);
+                    const std::string& readSeq2 = reads[neighbor].sequence;
+                    if (L2 > readSeq2.size() || L2 > contig.size()) {
+                        ryMatch = false;
+                    }
+                    for (size_t i = 0; ryMatch && i < L2; ++i) {
+                        const char rb = readSeq2[readSeq2.size() - L2 + i];
+                        const char cb = contig[i];
+                        if (i < 5 || i + 5 >= L2) { // First and last 5 bases
+                            if (!isRYMatch(cb, rb)) {
                                 ryMatch = false;
-                                break;
                             }
                         } else { // Middle bases must be a perfect match
-                            if (contig[contig.size() - best_overlap2.length + i] != reads[neighbor].sequence[i]) {
+                            if (cb != rb) {
                                 ryMatch = false;
-                                break;
                             }
                         }
                     }
@@ -1415,8 +1475,33 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 					
 
 					// After that, you should handle updating the scoring matrix and any further calculations
-					updateScoringMatrix(scoringMatrix, updatedSequence, newSeqPart, reads[neighbor].sequence.size(), reads[neighbor].probReadPostDamage);
-					updateCountMatrix(countMatrix, updatedSequence, newSeqPart, reads[neighbor].sequence.size(), reads[neighbor].countsRead, best_overlap2.length, false);
+					// New layout: read occupies [0, R), the old contig occupies [R-L, R-L+C). Rebuild both matrices
+					// explicitly (the old update*Matrix calls never shifted the existing matrices and read past the
+					// end of the read's count vector).
+					{
+					    const size_t R = readSeq2.size();
+					    const size_t shift = R - L2;
+					    const auto readScores = createScoringMatrix(readSeq2, reads[neighbor].probReadPostDamage);
+					    const auto readCounts = createCountMatrix(readSeq2, reads[neighbor].countsRead);
+					    std::vector<std::unordered_map<char, double>> newScoring(updatedSequence.size());
+					    std::vector<std::unordered_map<char, int>> newCounts(updatedSequence.size());
+					    for (size_t k = 0; k < shift && k < readScores.size(); ++k) {
+					        newScoring[k] = readScores[k]; // read-only part
+					    }
+					    for (size_t k = 0; k < scoringMatrix.size() && shift + k < newScoring.size(); ++k) {
+					        newScoring[shift + k] = scoringMatrix[k]; // overlap + rest keep the contig's values (as the append path does)
+					    }
+					    for (size_t k = 0; k < readCounts.size() && k < newCounts.size(); ++k) {
+					        newCounts[k] = readCounts[k];
+					    }
+					    for (size_t k = 0; k < countMatrix.size() && shift + k < newCounts.size(); ++k) {
+					        for (const auto& [base, cnt] : countMatrix[k]) {
+					            newCounts[shift + k][base] += cnt;
+					        }
+					    }
+					    scoringMatrix.swap(newScoring);
+					    countMatrix.swap(newCounts);
+					}
 					
 
                     if (scoringMatrix.size() != updatedSequence.size()) {
@@ -1939,6 +2024,19 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 		}
 
                 
+        // The overlap columns hold evidence from BOTH contigs. The branches above only added contig 2's counts
+        // when seq2 won or the column was masked; at matching columns and where seq1 won they were dropped.
+        // Recompute every overlap column as countMatrix1 + countMatrix2 (independent of the branch taken).
+        for (int ov = 0; ov < overlapLength; ++ov) {
+            const size_t idx1 = static_cast<size_t>(seq1Start + ov);
+            const size_t idx2 = static_cast<size_t>(ov);
+            if (idx1 >= mergedCountMatrix.size()) break;
+            std::unordered_map<char, int> summed;
+            if (idx1 < countMatrix1.size()) for (const auto& [b, c] : countMatrix1[idx1]) summed[b] += c;
+            if (idx2 < countMatrix2.size()) for (const auto& [b, c] : countMatrix2[idx2]) summed[b] += c;
+            mergedCountMatrix[idx1] = summed;
+        }
+
         int rest = seq2.size() - overlapLength;
         for (int r = 0; r < rest; ++r) {
             int index = r + overlapLength + seq1Start;
@@ -2051,8 +2149,8 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
 						}
 						
-                        mergedSeq[seq2Index] = seq2[seq1Index];
-                        mergedRySeq[seq2Index] = ry2[seq1Index];
+                        mergedSeq[seq2Index] = seq1[seq1Index];   // was seq2[seq1Index] (wrong string)
+                        mergedRySeq[seq2Index] = ry1[seq1Index];  // was ry2[seq1Index]
                    }
 				   continue;
                 }
@@ -2087,7 +2185,7 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						double total = countSeq1 + countSeq2;
 						if (countSeq2 / total >= 0.9) {
               
-	            			cerr << "switching " << countSeq2 / total << endl;
+	            			if (verbose_) cerr << "switching " << countSeq2 / total << endl;
 	            			mergedScoringMatrix[seq2Index] = scoringMatrix1[seq1Index];
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
@@ -2115,7 +2213,7 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 						double total = countSeq1 + countSeq2;
 						if (countSeq2 / total >= 0.65) {
               
-	            			cerr << "switching " << countSeq2 / total << endl;
+	            			if (verbose_) cerr << "switching " << countSeq2 / total << endl;
 	            			mergedScoringMatrix[seq2Index] = scoringMatrix1[seq1Index];
 							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
 							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
@@ -2215,6 +2313,17 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 		}
 
 
+        // Same as above: overlap columns = countMatrix2 + countMatrix1, whatever branch was taken.
+        for (int ov = 0; ov < overlapLength; ++ov) {
+            const size_t idx2 = static_cast<size_t>(seq2Start + ov);
+            const size_t idx1 = static_cast<size_t>(ov);
+            if (idx2 >= mergedCountMatrix.size()) break;
+            std::unordered_map<char, int> summed;
+            if (idx2 < countMatrix2.size()) for (const auto& [b, c] : countMatrix2[idx2]) summed[b] += c;
+            if (idx1 < countMatrix1.size()) for (const auto& [b, c] : countMatrix1[idx1]) summed[b] += c;
+            mergedCountMatrix[idx2] = summed;
+        }
+
         int rest = seq1.size() - overlapLength;
         for (int r = 0; r < rest; ++r) {
             int index = r + overlapLength + seq2Start;
@@ -2272,94 +2381,43 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 	}
 
 
-	for (size_t i = 0; i < mergedSeq.size(); ++i) {
-	    const auto& counts = mergedCountMatrix[i];
-	    int maxCount = -1;
-	    int totalCount = 0;
-	    std::vector<char> maxBases;
-	    int nonZeroBases = 0;
-
-	    // Determine totalCount, maxCount, and number of bases with non-zero counts
-	    for (const auto& [base, count] : counts) {
-	        if (count > 0) {
-	            ++nonZeroBases;
-	        }
-	        totalCount += count;
-	        if (count > maxCount) {
-	            maxCount = count;
-	            maxBases = {base};
-	        } else if (count == maxCount) {
-	            maxBases.push_back(base);
-	        }
+	// Re-call every column from the (now complete) counts with the --mode rule from the usage text
+	// (callBaseFromCounts). This replaces a per-mode block whose strict mode used 0.9 for transitions but 0.65
+	// for transversions, contradicting the usage text, and which printed one stderr line per changed column.
+	for (size_t i = 0; i < mergedSeq.size() && i < mergedCountMatrix.size(); ++i) {
+	    const char called = callBaseFromCounts(mergedCountMatrix[i], mode, 1);
+	    if (verbose_ && called != mergedSeq[i]) {
+	        std::cerr << "[keelime] mergeContigs: column " << i << " '" << mergedSeq[i] << "' -> '" << called << "' (" << mode << " mode)\n";
 	    }
-
-	    char originalBase = mergedSeq[i];
-
-	    if (mode == "reckless") {
-	        // Handle case where no base has any support
-	        if (maxCount <= 0 || maxBases.empty()) {
-	            mergedSeq[i] = 'N';
-	            std::cerr << "Reckless mode: All counts are zero at position " << i
-	                      << ", masking as 'N'\n";
-	            continue;
-	        }
-
-	        // Only correct if originalBase is not among the most frequent bases
-	        if (std::find(maxBases.begin(), maxBases.end(), originalBase) == maxBases.end()) {
-	            mergedSeq[i] = maxBases[0];
-	            std::cerr << "Reckless mode: Corrected position " << i
-	                      << " from '" << originalBase << "' to '" << mergedSeq[i] << "'\n";
-	            std::cerr << "Count matrix at position " << i << ":\n";
-	            for (const auto& [base, count] : counts) {
-	                std::cerr << "  Base " << base << ": " << count << "\n";
-	            }
-	        }
-
-	    } else if (mode == "normal") {
-	        if (nonZeroBases > 1) {
-	            double freq = static_cast<double>(maxCount) / totalCount;
-	            if (freq >= 0.65) {
-	                mergedSeq[i] = maxBases[0];
-	            } else {
-	                mergedSeq[i] = 'N';
-	                std::cerr << "Normal mode: Masked position " << i << " due to low frequency\n";
-	            }
-	        }
-
-	    } else if (mode == "strict") {
-	        if (nonZeroBases > 1) {
-	            double freq = static_cast<double>(maxCount) / totalCount;
-
-	            if (maxBases.size() == 1) {
-	                char topBase = maxBases[0];
-
-	                bool isTransition =
-	                    (originalBase == 'A' && topBase == 'G') ||
-	                    (originalBase == 'G' && topBase == 'A') ||
-	                    (originalBase == 'C' && topBase == 'T') ||
-	                    (originalBase == 'T' && topBase == 'C');
-
-	                if ((isTransition && freq >= 0.9) || (!isTransition && freq >= 0.65)) {
-	                    mergedSeq[i] = topBase;
-	                } else {
-	                    mergedSeq[i] = 'N';
-	                    std::cerr << "Strict mode: Masked position " << i << " due to insufficient confidence\n";
-	                }
-	            } else {
-	                mergedSeq[i] = 'N';  // Tie between top bases
-	                std::cerr << "Strict mode: Masked position " << i << " due to tie between top bases\n";
-	            }
-	        }
-	    }
+	    mergedSeq[i] = called;
 	}
-	
-	
-	
-	
+
     return {mergedSeq, mergedScoringMatrix, mergedNodeIDs, mergedRySeq, mergedCountMatrix, finalcut};
 }
 
 
+
+char assembly::callBaseFromCounts(const std::unordered_map<char, int>& counts, const std::string& mode, int minCov) const {
+    // Only A,C,G,T and '-' (deletion) are evidence; other keys (e.g. 'N' created by operator[]) are ignored.
+    static const char kBases[5] = {'A', 'C', 'G', 'T', '-'};
+    int total = 0;
+    int best = 0;
+    int nBest = 0;
+    char bestBase = 'N';
+    for (char b : kBases) {
+        auto it = counts.find(b);
+        const int c = (it == counts.end()) ? 0 : std::max(0, it->second);
+        total += c;
+        if (c > best) { best = c; bestBase = b; nBest = 1; }
+        else if (c == best && c > 0) { ++nBest; }
+    }
+    if (total == 0 || total < minCov) return 'N';   // never invent a base without coverage
+    if (nBest != 1) return 'N';                        // tie -> masked (usage text, reckless mode)
+    const double freq = static_cast<double>(best) / static_cast<double>(total);
+    if (mode == "strict") return (freq >= 0.90) ? bestBase : 'N';
+    if (mode == "reckless") return bestBase;           // unique plain majority
+    return (freq >= 0.65) ? bestBase : 'N';            // normal (default)
+}
 
 bool assembly::basesMatchWithDamage(char a, char b) {
     // Consider ancient DNA damage: C -> T and G -> A
@@ -3181,8 +3239,8 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 
 #ifdef DEBUGASS2
                 std::cerr << "Merging contig " << i << " (end) with contig " << j << " with overlap length: " << mergeResult.best_overlap.length << "\n";
-                cerr << "contig i seq " << std::get<0>(contigs[i]) << " contitg j seq " << get<0>(contigs[j]) << endl;
-                cerr << "contig i seq " << std::get<3>(contigs[i]) << " contitg j seq " << get<3>(contigs[j]) << endl;
+                if (verbose_) cerr << "contig i seq " << std::get<0>(contigs[i]) << " contitg j seq " << get<0>(contigs[j]) << endl;
+                if (verbose_) cerr << "contig i seq " << std::get<3>(contigs[i]) << " contitg j seq " << get<3>(contigs[j]) << endl;
 
             
 #endif
@@ -3242,7 +3300,7 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 
 #ifdef DEBUGASS2
                 std::cerr << "Merging contig N cases " << j << " (beginning) with contig " << i << " with overlap length: " << mergeResult.best_overlap.length << "\n";
-                cerr << "contig i seq " << std::get<0>(contigs[i]) << " contitg j seq " << get<0>(contigs[j]) << endl;
+                if (verbose_) cerr << "contig i seq " << std::get<0>(contigs[i]) << " contitg j seq " << get<0>(contigs[j]) << endl;
 #endif
                 mergedSeq = std::get<0>(contigs[j]) + Ns + std::get<0>(contigs[i]);
                 mergedRySeq = std::get<3>(contigs[j]) + Ns + std::get<3>(contigs[i]);
@@ -3319,11 +3377,11 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 
 #ifdef DEBUGASS2
             std::cerr << "Directly merging contig " << i << " with contig " << j << " with overlap length: " << mergeResult.best_overlap.length << "\n";
-            cerr << "at end " << mergeResult.isOverlapAtEnd << endl;
-            cerr << "contig i seq " << std::get<0>(contigs[i]) << " contitg j seq " << get<0>(contigs[j]) << endl;
-            cerr << "contig i seq " << std::get<3>(contigs[i]) << " contitg j seq " << get<3>(contigs[j]) << endl;
-            cerr << "contig i size " << std::get<0>(contigs[i]).size() <<" contitg j size " << get<0>(contigs[j]).size() << endl;
-            cerr << "contig i size " << std::get<3>(contigs[i]).size() <<" contitg j size " << get<3>(contigs[j]).size() << endl;
+            if (verbose_) cerr << "at end " << mergeResult.isOverlapAtEnd << endl;
+            if (verbose_) cerr << "contig i seq " << std::get<0>(contigs[i]) << " contitg j seq " << get<0>(contigs[j]) << endl;
+            if (verbose_) cerr << "contig i seq " << std::get<3>(contigs[i]) << " contitg j seq " << get<3>(contigs[j]) << endl;
+            if (verbose_) cerr << "contig i size " << std::get<0>(contigs[i]).size() <<" contitg j size " << get<0>(contigs[j]).size() << endl;
+            if (verbose_) cerr << "contig i size " << std::get<3>(contigs[i]).size() <<" contitg j size " << get<3>(contigs[j]).size() << endl;
 #endif
 
             auto con = mergeContigs(contigs[i], contigs[j], mergeResult.best_overlap.length, mergeResult.isOverlapAtEnd, mode);
@@ -3356,8 +3414,9 @@ void assembly::printScoringMatrix(const std::vector<std::unordered_map<char, dou
         if (scoreMap.empty()) {
             //scoreMat << "A=0\tC=0\tG=0\tT=0\t"; // Output zeros for Ns
         } else {
-            for (const auto& score : scoreMap) {
-                scoreMat << score.first << "=" << std::exp(score.second) << "\t";
+            for (char b : {'A', 'C', 'G', 'T', '-'}) { // fixed column order (unordered_map order is arbitrary)
+                auto it = scoreMap.find(b);
+                if (it != scoreMap.end()) scoreMat << b << "=" << std::exp(it->second) << "\t";
             }
         }
         scoreMat << "\n";
@@ -3377,8 +3436,9 @@ void assembly::printCountMatrix(const std::vector<std::unordered_map<char, int>>
         if (scoreMap.empty()) {
             //scoreMat << "A=0\tC=0\tG=0\tT=0\t"; // Output zeros for Ns
         } else {
-            for (const auto& score : scoreMap) {
-                scoreMat << score.first << "=" << score.second << "\t";
+            for (char b : {'A', 'C', 'G', 'T', '-'}) { // fixed column order; other keys (e.g. 'N') are not evidence
+                auto it = scoreMap.find(b);
+                scoreMat << b << "=" << (it == scoreMap.end() ? 0 : it->second) << "\t";
             }
         }
         scoreMat << "\n";
@@ -3429,17 +3489,20 @@ assembly::checkAndMergeContigs(
     }
 
     // Check for suitable overlap in both directions
-    OverlapResult overlapResult = get_overlap_length_and_score(s_i, s_j, lenMin, scoreMin);
-    OverlapResult overlapResult2 = get_overlap_length_and_score(s_j, s_i, lenMin, scoreMin);
+    // seq_i/seq_j are the RY-mer strings (tuple element 3), s_i/s_j the plain sequences (element 0). As elsewhere
+    // (find_overlaps, mergeAllPaths): RY space when damage profiles were given, plain bases otherwise.
+    // (This used to be inverted.)
+    OverlapResult overlapResult = get_overlap_length_and_score(seq_i, seq_j, lenMin, scoreMin);
+    OverlapResult overlapResult2 = get_overlap_length_and_score(seq_j, seq_i, lenMin, scoreMin);
     if (!specifiedDeam) {
-        overlapResult = get_overlap_length_and_score(seq_i, seq_j, lenMin, scoreMin);
-        overlapResult2 = get_overlap_length_and_score(seq_j, seq_i, lenMin, scoreMin);
+        overlapResult = get_overlap_length_and_score(s_i, s_j, lenMin, scoreMin);
+        overlapResult2 = get_overlap_length_and_score(s_j, s_i, lenMin, scoreMin);
     }
 
 #ifdef DEBUGASS2
     std::cerr << "OverlapResult: length = " << overlapResult.length << ", score = " << overlapResult.score << " length of common node ids " << commonNodeIds.size() << "\n";
     std::cerr << "OverlapResult2: length = " << overlapResult2.length << ", score = " << overlapResult2.score << "\n";
-    cerr << "seq size " << s_i.size() << " " << s_j.size() << endl;
+    if (verbose_) cerr << "seq size " << s_i.size() << " " << s_j.size() << endl;
 #endif
 
 
@@ -3533,8 +3596,10 @@ assembly::checkAndMergeContigs(
             }
         }
 
-        if (forcedOverlapLength >= s_i.size()) {
-            return contig_i;
+        // Returning contig_i here (or letting mergeContigs reject an overlap longer than contig_j, which also
+        // returns contig_i) made the caller mark contig_j as merged, silently dropping it. Do not merge instead.
+        if (forcedOverlapLength >= s_i.size() || forcedOverlapLength > s_j.size()) {
+            return std::nullopt;
         }
 
         bool isOverlapAtEnd = true;
@@ -3603,156 +3668,184 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
         deam3pfreqE = "";
     }
 
+  bool altMinSpecified = false;
+  string cladefilename;   // --clade; default <keelime_dir>/keelime_db.clade (set after parsing)
+
+  // Every option that takes a value consumes argv[i+1] (with a bounds check) and skips it, so values are never
+  // mistaken for options and an unknown option is an error instead of being silently ignored.
+  auto needValue = [&](int& i) -> string {
+      if (i + 1 >= argc) {
+          throw runtime_error("[keelime] Option " + string(argv[i]) + " requires a value");
+      }
+      ++i;
+      return string(argv[i]);
+  };
+  auto parseInt = [&](int& i) -> int {
+      const string opt = argv[i];
+      const string val = needValue(i);
+      try {
+          size_t used = 0;
+          const int v = stoi(val, &used);
+          if (used != val.size()) throw std::invalid_argument(val);
+          return v;
+      } catch (const std::exception&) {
+          throw runtime_error("[keelime] Option " + opt + " expects an integer, got '" + val + "'");
+      }
+  };
+  // Boolean switches: "-uR" alone means true; an explicit following true/false/1/0/yes/no is consumed.
+  // (They used to assign argv[i+1] (a char*) to a bool, so "-uR false" switched the option ON.)
+  auto parseOptionalBool = [&](int& i) -> bool {
+      if (i + 1 < argc) {
+          string v = argv[i + 1];
+          std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return std::tolower(c); });
+          if (v == "true" || v == "1" || v == "yes") { ++i; return true; }
+          if (v == "false" || v == "0" || v == "no") { ++i; return false; }
+      }
+      return true;
+  };
+
   for(int i=1;i<(argc);i++)
   {
+    const string opt = argv[i];
 
-    if(string(argv[i]) == "--keelime_dir" || string(argv[i]) == "--keelime-dir"){
-        sbdir = argv[i+1];
-        sbdirspecified=true; 
-        if(sbdir.back() != '/'){sbdir += '/';}
-        continue;
+    if(opt == "--keelime_dir" || opt == "--keelime-dir"){
+        sbdir = needValue(i);
+        sbdirspecified=true;
+        if(sbdir.empty() || sbdir.back() != '/'){sbdir += '/';}
     }
-
-    if(string(argv[i]) == "--dbprefix"){
-        dbprefixS = argv[i+1];
+    else if(opt == "--dbprefix"){
+        dbprefixS = needValue(i);
         dbprefixFound=true;
-        continue;
     }
-
-    if(string(argv[i]) == "-fq1"){
-        fastq1filename = argv[i+1];
-        const int idx = fastq1filename.find_last_of("/");
-        samplename=fastq1filename.substr(idx + 1);
-        samplename=fastq1filename;
+    else if(opt == "--clade"){
+        cladefilename = needValue(i);
+    }
+    else if(opt == "-fq1"){
+        fastq1filename = needValue(i);
+        samplename = fastq1filename.substr(fastq1filename.find_last_of('/') + 1); // npos + 1 == 0
         if (fastq1filename.ends_with(".fa") || fastq1filename.ends_with(".fasta") || fastq1filename.ends_with(".fa.gz") || fastq1filename.ends_with(".fasta.gz"))
             {throw runtime_error("[keelime] Input file must be FASTQ, not FASTA");}
-        continue;
-                            }
-
-    if(string(argv[i]) == "-fq2"){
-        fastq2filename = argv[i+1];
+    }
+    else if(opt == "-fq2"){
+        fastq2filename = needValue(i);
         if (fastq2filename.ends_with(".fa") || fastq2filename.ends_with(".fasta") || fastq2filename.ends_with(".fa.gz") || fastq2filename.ends_with(".fasta.gz"))
             {throw runtime_error("[keelime] Input file must be FASTQ, not FASTA");}
-        continue;
     }
-
-    if(string(argv[i]) == "-g"){
-        gamfilename = argv[i+1];
-        samplename = gamfilename;
-        continue;
-                            }
-    if(string(argv[i]) == "--deam5p"  ){
-            deam5pfreqE=string(argv[i+1]);
+    else if(opt == "-g"){
+        gamfilename = needValue(i);
+        samplename = gamfilename.substr(gamfilename.find_last_of('/') + 1);
+    }
+    else if(opt == "--deam5p"){
+        deam5pfreqE = needValue(i);
         specifiedDeam=true;
-            continue;
-        }
-
-    if(string(argv[i]) == "--deam3p"  ){
-        deam3pfreqE=string(argv[i+1]);
-    specifiedDeam=true;
-        continue;
     }
-
-    if(string(argv[i]) == "-t"){
-      if (stoi(argv[i+1]) < -1 || stoi(argv[i+1]) == 0) {throw runtime_error("[keelime] Error, invalid number of threads");}
-      if (stoi(argv[i+1]) == -1) {n_threads = thread::hardware_concurrency();}
-      else if (stoi(argv[i+1]) <= thread::hardware_concurrency()) {
-              n_threads = stoi(argv[i+1]);
-                                                                       }
+    else if(opt == "--deam3p"){
+        deam3pfreqE = needValue(i);
+        specifiedDeam=true;
+    }
+    else if(opt == "-t"){
+        const int t = parseInt(i);
+        const int hw = static_cast<int>(thread::hardware_concurrency());
+        if (t < -1 || t == 0) {throw runtime_error("[keelime] Error, invalid number of threads");}
+        if (t == -1) {n_threads = hw;}
+        else if (t <= hw) {n_threads = t;}
+        else {
+            n_threads = hw; // assign first, then report the value actually used
+            cerr << "[keelime] Warning, specified number of threads is greater than the number available. Using " << n_threads << " threads\n";
+        }
+    }
+    else if(opt == "-z"){
+        tmpdir = needValue(i);
+        if (tmpdir.empty() || tmpdir.back() != '/') {tmpdir += '/';}
+    }
+    else if(opt == "-M"){
+        altMin = needValue(i);
+        altMinSpecified = true;
+    }
+    else if(opt == "-i"){
+        interleaved = true;
+    }
+    else if(opt == "-o"){
+        outputfilename = needValue(i);
+    }
+    else if(opt == "-p" || opt == "--path"){
+        pathName = needValue(i);
+        pathNameFound=true;
+    }
+    else if(opt == "-mL" || opt == "--minLength"){
+        lenMin = parseInt(i);
+    }
+    else if(opt == "-mS" || opt == "--minScore" || opt == "--lenMin"){ // --lenMin kept as a deprecated alias
+        scoreMin = parseInt(i);
+    }
+    else if(opt == "-uR" || opt == "--unknownRef"){
+        unknownRef = parseOptionalBool(i);
+    }
+    else if(opt == "-mM" || opt == "--miniMeta"){
+        minimeta = parseOptionalBool(i);
+    }
+    else if(opt == "-m" || opt == "--mode"){
+        mode = needValue(i);
+    }
+    else if(opt == "-uC" || opt == "--useContigs"){
+        useRemaining = parseOptionalBool(i);
+    }
+    else if(opt == "-c" || opt == "--coverageBase"){
+        covBase = parseInt(i);
+    }
+    else if(opt == "--verbose" || opt == "-v"){
+        verbose_ = true;
+    }
+    else if(opt == "-h" || opt == "--help"){
+        cerr << usage() << "\n";
+        return 1;
+    }
     else {
-           cerr << "[keelime] Warning, specified number of threads is greater than the number available. Using " << n_threads << " threads\n";
-           n_threads = thread::hardware_concurrency();
-         }
-        continue;
-                                   }
-
-      if(string(argv[i]) == "-z"){
-          tmpdir = argv[i+1];
-          if (tmpdir.back() != '/') {tmpdir += '/';}
-          continue;
-                             }
-        if(string(argv[i]) == "-M"){
-            altMin = argv[i+1];
-            continue;
-                                }
-
-      if(string(argv[i]) == "-i"){
-            interleaved = true;
-            if (fastq2filename != ""){throw runtime_error("[keelime] If interleaved option chosen, keelime expects only one FASTQ file");}
-            continue;
-                               }
-        if(string(argv[i]) == "-o"){
-            outputfilename = argv[i+1];
-            continue;
-        }
-        if(string(argv[i]) == "-p" || string(argv[i]) == "--path"){
-            pathName = argv[i+1];
-            pathNameFound=true;
-            continue;
-        }
-        if(string(argv[i]) == "-mL" || string(argv[i]) == "--minLength"){
-            lenMin = stoi(argv[i+1]);
-            continue;
-        }
-        if(string(argv[i]) == "-mS" || string(argv[i]) == "--lenMin"){
-            scoreMin = stoi(argv[i+1]);
-            continue;
-        }
-        if(string(argv[i]) == "-uR" || string(argv[i]) == "--unknownRef"){
-            unknown = argv[i+1];
-            unknownRef = true;
-            continue;
-        }
-        if(string(argv[i]) == "-mM" || string(argv[i]) == "--miniMeta"){
-            minM = argv[i+1];
-            minimeta = true;
-            continue;
-        }
-        if(string(argv[i]) == "-m" || string(argv[i]) == "--mode"){
-            mode = argv[i+1];
-            continue;
-        }
-        if(string(argv[i]) == "-uC" || string(argv[i]) == "--useContigs"){
-            unknown = argv[i+1];
-            useRemaining = true;
-            continue;
-        }
-        if(string(argv[i]) == "-c" || string(argv[i]) == "--coverageBase"){
-            covBase = stoi(argv[i+1]);
-            continue;
-        }
-
-        
+        throw runtime_error("[keelime] Unknown option: " + opt + " (see 'vgan keelime --help')");
     }
+  }
+
+    if (mode != "normal" && mode != "strict" && mode != "reckless") {
+        throw runtime_error("[keelime] Invalid --mode '" + mode + "'; choose normal, strict or reckless");
+    }
+    if (covBase < 0) {
+        throw runtime_error("[keelime] -c must be >= 0");
+    }
+    if (lenMin < 1) {
+        throw runtime_error("[keelime] -mL must be >= 1");
+    }
+    if (interleaved && !fastq2filename.empty()) {
+        throw runtime_error("[keelime] If interleaved option chosen, keelime expects only one FASTQ file");
+    }
+    if (gamfilename.empty() && fastq1filename.empty()) {
+        throw runtime_error("[keelime] No input: give reads with -fq1 (and optionally -fq2) or a GAM with -g");
+    }
+    if (samplename.empty()) samplename = "sample";
 
 
     Euka ek;
 
-    string altMinFull;
     string dbprefix              = sbdir + dbprefixS;
-    if (altMin == "keelime_db"){
-        altMinFull            = sbdir + dbprefixS;
-    }else{
-        altMinFull            = sbdir + altMin;
-    }
-    
+    string altMinFull            = altMinSpecified ? (sbdir + altMin) : (sbdir + dbprefixS);
 
     string ogfilename     = dbprefix+".og";
     string vgfilename     = dbprefix+".vg";
-    string cladefilename  = sbdir + "keelime_db.clade";
+    if (cladefilename.empty()) {
+        cladefilename = sbdir + "keelime_db.clade";
+    }
     //string binsfilename   = sbdir + "keelime_db.bins";
     string gbwtfilename = dbprefix+".gbwt";
 
     if (specifiedDeam){
         cerr << "Computing probability of ancient damage based on provided damage profiles." << endl;
-        
+
     }else{
         cerr << "[keelime] Warning: No damage profiles provided. Assuming no ancient damage has occured." << endl;
     }
     cerr << "[keelime] running in " << mode << " assembly mode." << endl;
     Damage dmg;
     dmg.initDeamProbabilities(deam5pfreqE,deam3pfreqE);
-    
+
     if (!dbprefixFound){
         throw runtime_error("No database specified. Please choose a taxon of interest and specify it with the --dbprefix option. You can create a graph for you taxon of interested by using the make_graph_files.sh script.");
     }
@@ -3762,13 +3855,33 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
 
     vector<Clade *> * clade_vec = ek.load_clade_info(cladefilename, lengthToProf);
     if (clade_vec->empty()) {
-    throw std::runtime_error("Error: The clade vector is empty. Unable to proceed. Check if the soibean.clade file is not empty.");
+        cerr << "[keelime] Warning: the clade file " << cladefilename << " is missing or empty (give one with --clade; one line per taxon: id name dist noPaths startNode endNode). Using the whole graph's node range." << endl;
+    }
+
+    // load_clade_info stores each line 6 times, so i = 1, 7, 13, ... visits every line once.
+    // Take the node range from the matching line only (the old loop overwrote it with a fallback on every
+    // later non-matching line, so it survived only if the taxon was the last line of the file).
+    bool cladeFound = false;
+    int cladeStartNode = 0;
+    int cladeEndNode = 0;
+    for (size_t i = 1; i < clade_vec->size(); i += 6){
+        if(clade_vec->at(i)->name == dbprefixS){
+            cladeStartNode = clade_vec->at(i)->snode;
+            cladeEndNode = clade_vec->at(i)->enode;
+            cladeFound = true;
+            break;
+        }
+    }
+    if (!cladeFound && !clade_vec->empty()) {
+        // Safe since readOG_Euka.h no longer leaves nbpaths uninitialised for a prefix missing from the clade file.
+        cerr << "[keelime] Warning: taxon '" << dbprefixS << "' (--dbprefix) is not listed in " << cladefilename
+             << "; using the whole graph's node range." << endl;
     }
 
     const vector<double> qscore_vec = ek.get_qscore_vec();
     cerr << "Reading in variation graph ..." << endl;
 
-  
+
     auto [nodevector, minid, graph, node_path_matrix, path_names] = ek.readPathHandleGraph(ogfilename, 1, gbwtfilename, dbprefixS, clade_vec);
     if (nodevector.empty()) {
     throw std::runtime_error("Error: The nodevector is empty. Unable to proceed.");
@@ -3776,55 +3889,62 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     if (path_names.empty()) {
     throw std::runtime_error("Error: The path_names vector is empty. Unable to proceed.");
     }
+    if (!graph.has_path(pathName)) {
+        throw std::runtime_error("[keelime] Reference path '" + pathName + "' (-p) is not in the graph " + ogfilename + ".");
+    }
 
     //////// GIRAFFE MAPPING ///////
     string first_fifo = tmpdir + random_string(9);
     const char * fifo_A = first_fifo.c_str();
-    mkfifo(fifo_A, 0666);
-    pid_t wpid;
+    if (mkfifo(fifo_A, 0666) != 0) {
+        throw runtime_error("[keelime] Could not create FIFO " + first_fifo + ": " + strerror(errno));
+    }
     const vg::subcommand::Subcommand* sc = NULL;
 
     pid_t pid1 = fork();
-    
+
     if (pid1 == -1) {
+    remove(fifo_A);
     throw runtime_error("Error in fork");
     }
-    
-    if(pid1 == 0) {    // Child process
-    // Code for writing to the FIFO
-        if (gamfilename == "" ) {
-            //cerr << "Mapping reads..." << endl;
-            ek.map_giraffe(fastq1filename, fastq2filename, n_threads, interleaved, fifo_A, sc, tmpdir, sbdir, dbprefix, altMinFull);
-            //cerr << "and done" << endl;
-            exit(0);
-        
-        } else {
-            // Redirect buffer in case of GAM input
-            ifstream src(gamfilename);
-            ofstream dst(fifo_A);
-            dst << src.rdbuf();
-            exit(0);
-        }
-    }
-    
-    int status;
-    
-    cerr << "...done!" << endl;
-    
-    ////// EXTRACTING GRAPH INFORMATION //////
-    int startNode = 0;
-    int endNode = 0;
-    for (int i = 1; i<clade_vec->size(); i+=6){
-        
-            if(clade_vec->at(i)->name == dbprefixS){
-                
-                startNode = clade_vec->at(i)->snode;
-                endNode = clade_vec->at(i)->enode;
-            }else{
-                startNode = minid;
-                endNode = nodevector.size();
+
+    if(pid1 == 0) {    // Child process: writes the GAM stream into the FIFO
+        int childStatus = 0;
+        try {
+            if (gamfilename == "" ) {
+                ek.map_giraffe(fastq1filename, fastq2filename, n_threads, interleaved, fifo_A, sc, tmpdir, sbdir, dbprefix, altMinFull);
+            } else {
+                // Redirect buffer in case of GAM input
+                ifstream src(gamfilename, std::ios::binary);
+                if (!src) {
+                    cerr << "[keelime] Cannot open GAM file " << gamfilename << endl;
+                    childStatus = 1;
+                }
+                ofstream dst(fifo_A, std::ios::binary); // opening the FIFO also unblocks the reader on failure
+                if (!childStatus) dst << src.rdbuf();
             }
+        } catch (const std::exception& e) {
+            cerr << "[keelime] Mapping failed: " << e.what() << endl;
+            childStatus = 1;
         }
+        if (childStatus != 0) {
+            std::ofstream unblock(fifo_A); // make sure the parent's open() of the FIFO returns (it then sees EOF)
+        }
+        exit(childStatus);
+    }
+
+    ////// EXTRACTING GRAPH INFORMATION //////
+    int startNode = cladeStartNode;
+    int endNode = cladeEndNode;
+    if (!cladeFound) {
+        startNode = graph.min_node_id();
+        endNode = graph.max_node_id();
+    } else if (!graph.has_node(startNode) || !graph.has_node(endNode)) {
+        cerr << "[keelime] Warning: clade node range " << cladeStartNode << "-" << cladeEndNode << " for " << dbprefixS
+             << " is not in the graph; using the graph's own node range " << graph.min_node_id() << "-" << graph.max_node_id() << "." << endl;
+        startNode = graph.min_node_id();
+        endNode = graph.max_node_id();
+    }
 
 
     GraphData new_graph_data;
@@ -3841,37 +3961,46 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
 
     std::vector<frags> sequences;
 
+    // Default base quality for GAMs without (or with mismatched) per-base qualities. Warned about once.
+    const int DEFAULT_BASEQ = 30;
+    bool warnedNoQual = false;
+    // Largest fragment length the damage tables cover (subDeamDiNuc[L] exists for L <= maxDamageLen).
+    const size_t maxDamageLen = dmg.subDeamDiNuc.empty() ? 0 : dmg.subDeamDiNuc.size() - 1;
+
     for (; iter.has_current(); iter.advance()) {
         const vg::Alignment& a = *iter;
-        if (a.identity() != 0 && a.sequence().size() > 25) {
+        if (a.identity() != 0 && a.sequence().size() > 25 && a.path().mapping_size() > 0) {
             std::vector<int> nodeIDs;
             std::vector<int> offsets;
             std::vector<int> baseQ;
             std::vector<int> coverage;
 
-            auto [graph_seq, read_seq, mppg_sizes] = reconstruct_graph_sequence(graph, a.path(), a.sequence());
-            // cerr << "read " << read_seq << " ";
-            // cerr << "graph " << graph_seq << endl;
+            // Fixed helper: correct soft-clip labelling and deletion placement (see vgan_utils.h)
+            auto [graph_seq, read_seq, mppg_sizes] = reconstruct_graph_sequence_fixed(graph, a.path(), a.sequence());
+            const bool isRev = a.path().mapping(0).position().is_reverse();
             for (int n = 0; n < a.path().mapping().size(); ++n) {
-
-
                 const auto& mapping = a.path().mapping(n);
                 nodeIDs.emplace_back(mapping.position().node_id());
-                //cerr << mapping.position().node_id() << " ";
-                offsets.emplace_back(mapping.position().offset());
-                
 
                 int node_coverage = 0;
                 for (const auto& edit : mapping.edit()) {
                     node_coverage += edit.from_length();
                 }
                 coverage.emplace_back(node_coverage);
+
+                // Offsets are stored on the forward strand of the node (a reverse mapping's offset counts from
+                // the node's end), so reads from both strands sort consistently.
+                int off = mapping.position().offset();
+                if (mapping.position().is_reverse()) {
+                    const int nodeLen = static_cast<int>(graph.get_length(graph.get_handle(mapping.position().node_id())));
+                    off = std::max(0, nodeLen - off - node_coverage);
+                }
+                offsets.emplace_back(off);
             }
-            //cerr << endl;
 
             std::string sequence;
             string graphSeq;
-            if (a.path().mapping(0).position().is_reverse()) {
+            if (isRev) {
                 std::reverse(nodeIDs.begin(), nodeIDs.end());
                 std::reverse(offsets.begin(), offsets.end());
                 std::reverse(coverage.begin(), coverage.end());
@@ -3881,56 +4010,71 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
                 sequence = read_seq;
                 graphSeq = graph_seq;
             }
+            if (graphSeq.size() != sequence.size()) {
+                if (verbose_) cerr << "[keelime] Skipping read " << a.name() << ": read/graph alignment strings differ in length" << endl;
+                continue;
+            }
+
+            // Read length in bases (columns that are not deletions) and per-base qualities.
+            // read_seq has a '-' for every deleted reference base, so it is longer than a.quality(); the quality
+            // and damage position must come from a counter over READ bases only (the old code indexed
+            // a.quality() by alignment column, reading past its end and shifting every quality after a deletion).
+            const size_t readLen = static_cast<size_t>(std::count_if(sequence.begin(), sequence.end(), [](char c) { return c != '-'; }));
+            const std::string& qual = a.quality();
+            const bool haveQual = (qual.size() == a.sequence().size() && qual.size() == readLen);
+            if (!haveQual && !warnedNoQual) {
+                cerr << "[keelime] Warning: alignment(s) without per-base qualities (e.g. " << a.name()
+                     << "); using base quality " << DEFAULT_BASEQ << " for them." << endl;
+                warnedNoQual = true;
+            }
 
             std::vector<std::array<double, 5>> probReadPostDamage;
 			vector<array<int,5>>countsRead;
 
-            for (int s = 0; s < sequence.size(); ++s) {
-                baseQ.emplace_back(a.quality()[s]);
-            }
-            if (a.path().mapping(0).position().is_reverse()) {
-                reverse(baseQ.begin(), baseQ.end());
-            }
             int counter = 0;
-            for(int s = 0; s <sequence.size(); ++s){
-
+            size_t ri = 0; // index of the current read base in `sequence` orientation (forward on the graph)
+            for(size_t s = 0; s <sequence.size(); ++s){
 
                 if(graphSeq[s] == '-' || graphSeq[s] == 'N' || graphSeq[s] == 'S'){
                      counter++;
                 }
 
-
+                // Position of this base from the 5' end of the read AS SEQUENCED: for a reverse-strand alignment
+                // `sequence` is the reverse complement, so read position = readLen-1-ri.
+                const size_t readPos = isRev ? (readLen - 1 - std::min(ri, readLen - 1)) : ri;
 
                 std::array<double, 5> probBasePostDamage = {0.0, 0.0, 0.0, 0.0, 0.0};
 				array<int,5> countBase = {0,0,0,0,0};
 
-                if(sequence[s] == 'N' || sequence[s] == 'S'){
-                   
-                    probBasePostDamage = {0.20, 0.20, 0.20, 0.20, 0.20};
-					//countBase = {0,0,0,0,0};
-					
-                    probReadPostDamage.push_back(probBasePostDamage);
-					countsRead.push_back(countBase);
-					
-				}else if(sequence[s] == '-'){
+                if(sequence[s] == '-'){
+				    baseQ.emplace_back(0); // deletion column: no read base, no quality
 				    probBasePostDamage = {INDELERRORPROB/4, INDELERRORPROB/4, INDELERRORPROB/4, INDELERRORPROB/4, 1-INDELERRORPROB};
 				    probReadPostDamage.push_back(probBasePostDamage);
-			
+
 					countBase = {0,0,0,0,1};
 					countsRead.push_back(countBase);
-                
-                }else{
+					continue; // does not advance ri
+                }
+
+                int q = haveQual ? static_cast<int>(static_cast<unsigned char>(qual[readPos])) : DEFAULT_BASEQ;
+                q = std::min<int>(q, static_cast<int>(qscore_vec.size()) - 1);
+                baseQ.emplace_back(q);
+                ++ri;
+
+                const int baseIdx = (sequence[s] == 'A') ? 0 : (sequence[s] == 'C') ? 1 : (sequence[s] == 'G') ? 2 : (sequence[s] == 'T') ? 3 : -1;
+                if(baseIdx < 0){ // N or any other non-ACGT character
+                    probBasePostDamage = {0.20, 0.20, 0.20, 0.20, 0.20};
+                    probReadPostDamage.push_back(probBasePostDamage);
+					countsRead.push_back(countBase);
+				}else{
 
                     double probBasePreDamage[5] = {0.0};
-					std::array<int, 5> countBase = {0, 0, 0, 0, 0};
-					
-
                     for (int bpo = 0; bpo < 5; ++bpo) {
-                        if ("ACGT-"[bpo] == sequence[s]) {
-                            probBasePreDamage[bpo] = 1 - qscore_vec[static_cast<unsigned char>(baseQ[s])];
+                        if (bpo == baseIdx) {
+                            probBasePreDamage[bpo] = 1 - qscore_vec[q];
 							countBase[bpo]++;
                         } else {
-                            probBasePreDamage[bpo] = qscore_vec[static_cast<unsigned char>(baseQ[s])] / 4;
+                            probBasePreDamage[bpo] = qscore_vec[q] / 4;
                         }
                     }
 #ifdef DEBUGDAM
@@ -3939,31 +4083,33 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
                         std::cerr << std::setprecision(14) << bpo << "\t" << probBasePreDamage[bpo] << std::endl;
                     }
 #endif
-                    
-                   
+                    // Damage table lookup in READ orientation: subDeamDiNuc[L][pos].p[orig][post]. For a reverse
+                    // alignment the bases here are complemented (comp(i) = 3 - i) and the position is counted from
+                    // the other end, so a C->T at the read's 5' end appears as G->A at the 3' end of `sequence`.
+                    // Reads longer than the table keep their distance to the nearer end.
+                    size_t L = readLen;
+                    size_t pos = readPos;
+                    if (L > maxDamageLen && maxDamageLen > 0) {
+                        pos = (pos < maxDamageLen / 2) ? pos : maxDamageLen - std::min(maxDamageLen, L - pos);
+                        L = maxDamageLen;
+                    }
+                    const bool damageOK = (L < dmg.subDeamDiNuc.size() && pos < dmg.subDeamDiNuc[L].size());
                     for (int bpd = 0; bpd < 4; ++bpd) {
                         for (int bpo = 0; bpo < 4; ++bpo) {
-                            
-                            probBasePostDamage[bpd] += probBasePreDamage[bpo]*dmg.subDeamDiNuc[sequence.size()][s].p[bpo][bpd];
-                            
-                            
+                            double pd = (bpo == bpd) ? 1.0 : 0.0; // no table entry: no damage
+                            if (damageOK) {
+                                pd = isRev ? dmg.subDeamDiNuc[L][pos].p[3 - bpo][3 - bpd]
+                                           : dmg.subDeamDiNuc[L][pos].p[bpo][bpd];
+                            }
+                            probBasePostDamage[bpd] += probBasePreDamage[bpo] * pd;
                         }
                     }
-                    
+
                     // Handle indel error separately
                     for (int bpo = 0; bpo < 5; ++bpo) {
                         probBasePostDamage[4] += probBasePreDamage[bpo] * INDELERRORPROB; // This is separate to ensure proper handling
-                        
                     }
-                    for (int bpo = 0; bpo < 4; ++bpo) {
-                        if ("ACGT"[bpo] == sequence[s]) {
-                                probBasePostDamage[bpo] -= INDELERRORPROB;
-                        } else {
-                           continue;
-                        }
-                    }
-                    
-
+                    probBasePostDamage[baseIdx] -= INDELERRORPROB;
 
 #ifdef DEBUGDAM
                     std::cerr << "After damage matrix " << std::endl;
@@ -3971,8 +4117,6 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
                         std::cerr << std::setprecision(14) << bpd << "\t" << probBasePostDamage[bpd] << std::endl;
                     }
 #endif
-
-
                     countsRead.push_back(countBase);
                     probReadPostDamage.push_back(probBasePostDamage);
                 }
@@ -3980,7 +4124,10 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
             pair<bool,int> cutbool = make_pair(false, 0);
             int dec = 0;
             if (counter >= 3){
-                if (graph_seq[0] == '-'){
+                // 1 = the (graph-forward) start of the read is an insertion/soft clip, 2 = otherwise.
+                // Uses graphSeq (forward orientation; the old code looked at graph_seq before reverse-
+                // complementing) and accepts 'S' because the fixed helper labels a leading insertion as soft clip.
+                if (graphSeq[0] == '-' || graphSeq[0] == 'S'){
                     dec = 1;
                 }else {
                     dec = 2;
@@ -3993,8 +4140,22 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
             sequences.push_back({name, sequence, graphSeq, nodeIDs, offsets, baseQ, coverage, probReadPostDamage, countsRead, cutbool});
         }
     }
+    gam_file.close();
 
-        
+    // The mapping child has finished writing (EOF on the FIFO): reap it, check it, remove the FIFO.
+    {
+        int status = 0;
+        pid_t w;
+        do { w = waitpid(pid1, &status, 0); } while (w == -1 && errno == EINTR);
+        remove(fifo_A);
+        if (w == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            throw std::runtime_error(gamfilename.empty() ? "[keelime] Read mapping (giraffe) failed; see the messages above."
+                                                         : "[keelime] Reading the GAM file " + gamfilename + " failed.");
+        }
+    }
+    cerr << "...done!" << endl;
+
+
     /////////////////////////////////////////////
 
 
@@ -4005,19 +4166,6 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     });
     convertToRYmerSpace(sequences);
 
-    std::map<int, int> offsetsMap;
-    map<int, int> covMap;
-    
-
-    // Fill offsetsMap and nodeCoverageMap
-    for (const auto& seq : sequences) {
-        for (size_t i = 0; i < seq.nodeIDs.size(); ++i) {
-            int nodeID = seq.nodeIDs[i];
-            
-            offsetsMap[nodeID] = seq.offsets[i];
-            covMap[nodeID] = seq.coverage[i];
-        }
-    }
 
     if (sequences.empty()) {
     throw std::runtime_error("Error: No reads are mapped. Unable to proceed.");
@@ -4034,13 +4182,16 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
 
     // FIND INITIAL OVERLAPS 
     find_overlaps(sequences, lenMin, g, overlap_map, density_vec.first, scoreMin, density_vec.second, lenMin, specifiedDeam);
-    g.print_adjacency_list();
+    if (verbose_) g.print_adjacency_list(); // was printed unconditionally to stdout
     cerr << "... done!" << endl;
     cerr << "Building contigs ..." << endl;
     int startVertex = 0;
 
     // CONSTRUCT FIRST SET OF CONTIGS BASED ON THE BREADTH FIRST SEARCH
-    auto contigs = mergeAllPaths(g, overlap_map, sequences, 1, specifiedDeam, minimeta, new_graph_data, lenMin);
+    // The last argument of mergeAllPaths / mergeOverlappingContigs is only used as the minimum overlap SCORE
+    // (get_overlap_length_and_score's 4th argument); it used to receive lenMin (-mL). The minimum length stays 1
+    // at these steps: read pairs were already required to overlap by >= -mL in find_overlaps.
+    auto contigs = mergeAllPaths(g, overlap_map, sequences, 1, specifiedDeam, minimeta, new_graph_data, scoreMin);
 
     auto filteredContigs = removeSubsetContigs(contigs);
     cerr << "... done!" << endl;
@@ -4090,14 +4241,14 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     
     /////////// RUNNING MERGING OF CONTIGS ///////////////////////
     cerr << "Merging overlapping contigs ..." << endl;
-    auto mergedContigs = mergeOverlappingContigs(filteredContigs, 1, nodeSequenceMap2, specifiedDeam, mode, lenMin);
+    auto mergedContigs = mergeOverlappingContigs(filteredContigs, 1, nodeSequenceMap2, specifiedDeam, mode, scoreMin);
 
     bool changesMade;
     int iteration = 0; 
 
     do {
         auto previousSize = mergedContigs.size();
-        mergedContigs = mergeOverlappingContigs(mergedContigs, 1, nodeSequenceMap2, specifiedDeam, mode, lenMin);
+        mergedContigs = mergeOverlappingContigs(mergedContigs, 1, nodeSequenceMap2, specifiedDeam, mode, scoreMin);
         changesMade = (mergedContigs.size() < previousSize);
 
 
@@ -4150,11 +4301,16 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
 
     // Insert unmatched contigs based on their range
     for (const auto& unmatchedContig : unmatchedContigs) {
-        int rangeUnmatched = std::get<2>(nodeSequenceMap2.at(std::get<2>(unmatchedContig).front()));
+        // .at() threw for a front node that lies on no path; such contigs now go to the end
+        auto orderOf = [&nodeSequenceMap2](int nodeId) {
+            auto it = nodeSequenceMap2.find(nodeId);
+            return it == nodeSequenceMap2.end() ? std::numeric_limits<int>::max() : std::get<2>(it->second);
+        };
+        int rangeUnmatched = orderOf(std::get<2>(unmatchedContig).front());
         //std::cerr << "Inserting unmatched contig with range: " << rangeUnmatched << "\n";
 
-        auto it = std::find_if(orderedContigs.begin(), orderedContigs.end(), [&nodeSequenceMap2, rangeUnmatched](const auto& contig) {
-            int range = std::get<2>(nodeSequenceMap2.at(std::get<2>(contig).front()));
+        auto it = std::find_if(orderedContigs.begin(), orderedContigs.end(), [&orderOf, rangeUnmatched](const auto& contig) {
+            int range = orderOf(std::get<2>(contig).front());
             return range > rangeUnmatched;
         });
 
@@ -4211,245 +4367,171 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
 
     cerr << "\nWriting contigs to fasta: " << outputfilename + "Contig.fa.gz" << endl;
     string contig = outputfilename + "Contig.fa";
-    writeContigsToFasta(finalMergedContigs, contig);
+    writeContigsToFasta(finalMergedContigs, contig, dbprefixS);
 
     /////////////////// CONSENSUS CALLING ////////////////////////
+    // Contigs are laid out on the reference path (-p) in path order. Each contig's start coordinate is found by
+    // aligning its first bases to the path sequence around its first path node (allowing C<->T / G<->A), and the
+    // gap to the previous contig is filled with that many 'N's. The old code derived the N count from a
+    // fixed-shift "stop at first mismatch" comparison against a single node, which gave either 0 or roughly a
+    // whole node of Ns depending on chance, so the consensus drifted against the reference coordinates.
+    // Without -uR, consensus index == reference coordinate (up to indels inside contigs).
     std::cerr << "\nCalling consensus sequence...\n";
     std::string fasta;
-    int counter = 0, con = 0;
     std::unordered_set<size_t> usedContigs;
 
-    bool isInContig = false;
-    int lastNodeId = -1;
-    std::string contig_seq;
-    
-    // extend the existing contig by checking where the best overlap is. This is assuming that the normal overlap function didnt have results ( this function is stored here for convinience)
-    auto findMatch = [this](const std::string& contig, const std::string& node_seq, bool from_start) -> int {
-        size_t max_match_length = std::min(contig.size(), node_seq.size());
-        size_t len = 0;
-	// checking witch way to merge 
-        if (from_start) {
-            // Start from the beginning of the contig and the end of the node_seq
-            for (size_t i = 0; i < max_match_length; ++i) {
-                if (!basesMatchWithDamage(contig[i], node_seq[node_seq.size() - max_match_length + i])) {
-                    break; // Stop at the first mismatch considering DNA damage
-                }
-                len++;
-            }
-        } else {
-            // Start from the end of the contig and the beginning of the node_seq
-            for (size_t i = 0; i < max_match_length; ++i) {
-                if (!basesMatchWithDamage(contig[contig.size() - max_match_length + i], node_seq[i])) {
-                    break; // Stop at the first mismatch considering DNA damage
-                }
-                len++;
-            }
+    std::vector<std::unordered_map<char, double>> finalScoringMatrix;  // one entry per fasta column
+	std::vector<std::unordered_map<char, int>> finalCountMatrix;        // one entry per fasta column
+    const std::unordered_map<char, double> padScores = {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}};
+    const std::unordered_map<char, int> padCounts = {{'A', 0}, {'C', 0}, {'G', 0}, {'T', 0}, {'-', 0}};
+    auto appendNs = [&](size_t count) {
+        fasta.append(count, 'N');
+        finalScoringMatrix.insert(finalScoringMatrix.end(), count, padScores);
+        finalCountMatrix.insert(finalCountMatrix.end(), count, padCounts);
+    };
+    auto appendContig = [&](const auto& contigTuple, size_t skip) {
+        const std::string& cseq = std::get<0>(contigTuple);
+        const auto& cscores = std::get<1>(contigTuple);
+        const auto& ccounts = std::get<4>(contigTuple);
+        for (size_t k = skip; k < cseq.size(); ++k) {
+            fasta += cseq[k];
+            finalScoringMatrix.push_back(k < cscores.size() ? cscores[k] : padScores);
+            finalCountMatrix.push_back(k < ccounts.size() ? ccounts[k] : padCounts); // missing counts -> masked
         }
-
-        return (len == 0) ? -1 : static_cast<int>(len);
     };
 
+    // Reference path sequence and the first coordinate of every path node
+    std::string pathSeq;
+    std::unordered_map<int, size_t> nodeStartOnPath;
+    for (const auto& [nid, nlen] : nodeLengths) {
+        if (nodeStartOnPath.find(nid) == nodeStartOnPath.end()) nodeStartOnPath[nid] = pathSeq.size();
+        pathSeq += std::get<0>(nodeSequenceMap.at(nid));
+    }
 
-    size_t currentPosition = 0;  // Tracks the continuous position in the final FASTA sequence - This should have a maximum seq length 
-    std::vector<std::unordered_map<char, double>> finalScoringMatrix;  // Full scoring matrix for the entire sequence
-	std::vector<std::unordered_map<char, int>> finalCountMatrix; 
-    
-    // this is going through each node of the nodeLengths vector (all node IDs for the chosen path) 
+    // Start coordinate of `cseq` on the path, searched in [anchor - |cseq|, anchor + anchorLen].
+    // Returns the anchor node's start when no placement with >= 8 compared bases and <= 20% mismatches exists.
+    auto placeContig = [&](const std::string& cseq, size_t anchor, size_t anchorLen) -> size_t {
+        const size_t K = std::min<size_t>(cseq.size(), 32);
+        const size_t lo = anchor - std::min(anchor, cseq.size());
+        const size_t hi = std::min(pathSeq.size(), anchor + anchorLen);
+        size_t bestP = anchor;
+        double bestFrac = 2.0;
+        size_t bestDist = std::numeric_limits<size_t>::max();
+        for (size_t P = lo; P < hi; ++P) {
+            size_t compared = 0, mism = 0, ref = P;
+            for (size_t k = 0; k < K && ref < pathSeq.size(); ++k, ++ref) {
+                const char cb = cseq[k];
+                if (cb == 'N' || cb == '-') continue; // '-' = reference base deleted in the sample: consumes ref
+                ++compared;
+                if (!basesMatchWithDamage(cb, pathSeq[ref])) ++mism;
+            }
+            if (compared < 8) continue;
+            const double frac = static_cast<double>(mism) / compared;
+            const size_t dist = (P > anchor) ? P - anchor : anchor - P;
+            if (frac < bestFrac || (frac == bestFrac && dist < bestDist)) {
+                bestFrac = frac; bestP = P; bestDist = dist;
+            }
+        }
+        if (bestFrac > 0.20) {
+            if (verbose_) std::cerr << "[keelime] No reliable placement for a contig of length " << cseq.size() << "; using its first path node's start " << anchor << "\n";
+            return anchor;
+        }
+        return bestP;
+    };
+
+    size_t refPos = 0; // reference coordinate reached so far (== fasta.size() without -uR)
+    size_t placedContigs = 0;
     for (size_t n = 0; n < nodeLengths.size(); ++n) {
-        int key = nodeLengths[n].first; // node ID
-        size_t value = nodeLengths[n].second; // node length 
-        // looking for a contig based on the node ID key (again not optimal function storage)
-        auto findContig = [&](int key) {
-            return std::find_if(finalMergedContigs.begin(), finalMergedContigs.end(), [key](auto& contig) {
-                return std::find(std::get<2>(contig).begin(), std::get<2>(contig).end(), key) != std::get<2>(contig).end();
-            });
-        }; 
+        const int key = nodeLengths[n].first;
+        auto it_contig = std::find_if(finalMergedContigs.begin(), finalMergedContigs.end(), [key](auto& c) {
+            return std::find(std::get<2>(c).begin(), std::get<2>(c).end(), key) != std::get<2>(c).end();
+        });
+        if (it_contig == finalMergedContigs.end()) continue;
+        const size_t ci = static_cast<size_t>(it_contig - finalMergedContigs.begin());
+        if (usedContigs.find(ci) != usedContigs.end()) continue;
+        usedContigs.insert(ci);
 
-        auto it_contig = findContig(key);
-        // contig is valid and not used before!
-        if (it_contig != finalMergedContigs.end() && usedContigs.find(it_contig - finalMergedContigs.begin()) == usedContigs.end()) {
-            auto& contig = *it_contig;
-            contig_seq = std::get<0>(contig); // Sequence of the contig
-            const auto& scoringMatrix = std::get<1>(contig); //scoring matrix of the contig
-			const auto& countMatrix = get<4>(contig); // count matrix of the contig
-            std::pair<bool, int> cutbool = std::get<5>(contig); // do we have trustworthy endings on node IDs?
+        const std::string& cseq = std::get<0>(*it_contig);
+        if (cseq.empty()) continue;
 
-            int nodeID_to_use = key;
-            for (int nodeID : std::get<2>(contig)) {
-                if (std::find_if(nodeLengths.begin(), nodeLengths.end(), [nodeID](const std::pair<int, size_t>& p) { return p.first == nodeID; }) != nodeLengths.end()) {
-                    nodeID_to_use = nodeID;
-                    break;
-                }
-            }
+        if (unknownRef) {
+            // -uR: no reference coordinates, no N bridges; one 'N' keeps separate contigs from being fused
+            if (!fasta.empty()) appendNs(1);
+            appendContig(*it_contig, 0);
+            ++placedContigs;
+            continue;
+        }
 
-            std::string node_seq = std::get<0>(nodeSequenceMap.at(nodeID_to_use));
-            int overlap_start = findMatch(contig_seq, node_seq, true); // uses the findMatch function to check where on the node sequence we place the existing contig and the new contig 
-            
-            int NsToAdd_start = 0; // how many Ns inbetween the two contigs
-            if (overlap_start == -1) {
-                NsToAdd_start = 0; // if all fails and damage or sth else results in no matches just don't add Ns
-            }else{
-                NsToAdd_start = node_seq.size() - overlap_start; 
-                if(NsToAdd_start < 0 ){
-                    NsToAdd_start = 0;
-                }
-            }
-
-            // Add Ns to fasta and zeros to scoring matrix if not restricted by cutbool
-            if (cutbool.first) {
-                NsToAdd_start = 0; // if we don't trust the node ID in the first place just put no N inbetween. 
-            }
-            //std::cerr << "Node ID: " << key << ", Adding Ns (start): " << NsToAdd_start << std::endl;
-
-            fasta += std::string(NsToAdd_start, 'N');
-            finalScoringMatrix.resize(currentPosition + NsToAdd_start, {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}});
-			finalCountMatrix.resize(currentPosition + NsToAdd_start, {{'A', 0}, {'C', 0}, {'G', 0}, {'T', 0}, {'-', 0}});
-            currentPosition += NsToAdd_start;
-
-            // Add contig sequence to fasta and extend the scoring matrix with contig's matrix
-            fasta += contig_seq;
-            finalScoringMatrix.insert(finalScoringMatrix.end(), scoringMatrix.begin(), scoringMatrix.end());
-			finalCountMatrix.insert(finalCountMatrix.end(), countMatrix.begin(), countMatrix.end());
-            currentPosition += contig_seq.size();
-
-            // Mark the contig as used
-            usedContigs.insert(it_contig - finalMergedContigs.begin());
-
-            lastNodeId = std::get<2>(contig).back();
-            isInContig = true;
-        } else { // if the node ID is not part of the contig
-            if (isInContig) { // checking for overlaps again (did we miss an overlap or a subset)
-                if (key == lastNodeId) { // find the ending of the contig and merge on the node ID (safty measure)
-                    std::string node_seq = std::get<0>(nodeSequenceMap.at(key));
-                    int overlap = findMatch(contig_seq, node_seq, false);
-                    
-                    int NsToAdd = 0;
-                    if (overlap == -1) {
-                        NsToAdd = 1;
-                    }else{
-                        NsToAdd = node_seq.size() - overlap;
-                        if(NsToAdd < 0 ){
-                            NsToAdd = 0;
-                        }
-                    }
-                    if (std::pair<bool, int> cutbool = std::get<5>(*it_contig); cutbool.first) {
-                        NsToAdd = 1;
-                    }
-                    //std::cerr << "Node ID: " << key << ", Adding Ns (overlap): " << NsToAdd << std::endl;
-
-                    fasta += std::string(NsToAdd, 'N');
-                    finalScoringMatrix.resize(currentPosition + NsToAdd, {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}});
-					finalCountMatrix.resize(currentPosition + NsToAdd, {{'A', 0}, {'C', 0}, {'G', 0}, {'T', 0}, {'-', 0}});
-                    currentPosition += NsToAdd;
-                    isInContig = false;
-                }
-            } else {
-                //std::cerr << "Node ID: " << key << ", Adding Ns (not in contig): " << value << std::endl;
-                if(unknownRef){
-		    cerr << "Unknown reference specifed: The progam will not try to bridge unknown Node IDs between contigs with 'N'. " << endl;
-                    //fasta += std::string(1, 'N');
-                }else{
-                    finalScoringMatrix.resize(currentPosition + value, {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}});
-					finalCountMatrix.resize(currentPosition + value, {{'A', 0}, {'C', 0}, {'G', 0}, {'T', 0}, {'-', 0}});
-                    currentPosition += value;
-                    fasta += string(value, 'N');
-                }
+        const size_t P = placeContig(cseq, nodeStartOnPath[key], nodeLengths[n].second);
+        size_t skip = 0;
+        if (P > refPos) {
+            appendNs(P - refPos);
+        } else if (P < refPos) {
+            // Overlaps what is already in the consensus (it did not merge with the previous contig): keep the
+            // earlier calls and drop this contig's overlapping prefix instead of duplicating sequence.
+            skip = refPos - P;
+            if (skip >= cseq.size()) {
+                if (verbose_) std::cerr << "[keelime] Contig " << ci + 1 << " lies entirely inside the consensus already; skipped\n";
+                continue;
             }
         }
+        appendContig(*it_contig, skip);
+        refPos = std::max(refPos, P + cseq.size());
+        ++placedContigs;
+    }
+    if (!unknownRef && fasta.size() < pathSeq.size()) {
+        appendNs(pathSeq.size() - fasta.size()); // uncovered tail of the reference path
     }
 
-    // Add any remaining unused contigs - this is a senario that would only happen if we have a large divergence and node IDs couldnt bridge all the contigs. 
-
-    if(useRemaining){
-    for (size_t i = 0; i < finalMergedContigs.size(); ++i) {
-        if (usedContigs.find(i) == usedContigs.end()) {
-            auto& contig = finalMergedContigs[i];
-            contig_seq = std::get<0>(contig);
-            const auto& scoringMatrix = std::get<1>(contig);
-			const auto& countMatrix = get<4>(contig);
-            std::pair<bool, int> cutbool = std::get<5>(contig);
-
-            // Add Ns to the start if necessary and not restricted by cutbool
-            int NsToAdd_start = 0;
-            if (isInContig) {
-                auto iter = nodeSequenceMap.find(std::get<2>(contig).front());
-                if (iter != nodeSequenceMap.end()) {
-                    std::string node_seq = std::get<0>(iter->second);  // Access the found element
-                    NsToAdd_start = findMatch(contig_seq, node_seq, true);
-                    if(NsToAdd_start < 0){
-                        NsToAdd_start = 0;
-                    }
-                } else {
-                    NsToAdd_start = 0;  // Default to adding one 'N' if not found
-                }
-            }
-            if (cutbool.first) {
-                NsToAdd_start = 1;
-            }
-            std::cerr << "Adding remaining contig with Ns (start): " << NsToAdd_start << std::endl;
-
-            fasta += std::string(NsToAdd_start, 'N');
-            finalScoringMatrix.resize(currentPosition + NsToAdd_start, {{'A', log(0.20)}, {'C', log(0.20)}, {'G', log(0.20)}, {'T', log(0.20)}, {'-', log(0.20)}});
-			finalCountMatrix.resize(currentPosition + NsToAdd_start, {{'A', 0}, {'C', 0}, {'G', 0}, {'T', 0}, {'-', 0}});
-            currentPosition += NsToAdd_start;
-
-            // Add contig sequence to fasta and extend the scoring matrix with contig's matrix
-            fasta += contig_seq;
-            finalScoringMatrix.insert(finalScoringMatrix.end(), scoringMatrix.begin(), scoringMatrix.end());
-			finalCountMatrix.insert(finalCountMatrix.end(), countMatrix.begin(), countMatrix.end());
-            currentPosition += contig_seq.size();
+    // -uC: contigs that could not be placed on the path, appended after a single 'N' each
+    size_t remainingAdded = 0;
+    if (useRemaining) {
+        for (size_t i = 0; i < finalMergedContigs.size(); ++i) {
+            if (usedContigs.find(i) != usedContigs.end()) continue;
+            if (std::get<0>(finalMergedContigs[i]).empty()) continue;
+            if (!fasta.empty()) appendNs(1);
+            appendContig(finalMergedContigs[i], 0);
+            ++remainingAdded;
         }
     }
+    std::cerr << "Placed " << placedContigs << " contig(s) on path " << pathName;
+    if (useRemaining) std::cerr << ", appended " << remainingAdded << " unplaced contig(s)";
+    std::cerr << "\n";
+
+    // Final call of every column from its counts with the --mode rule and the -c threshold (callBaseFromCounts).
+    // The old pass replaced every base with the plain count majority, undoing normal/strict masking, broke ties
+    // by hash order, filled zero-coverage columns with an arbitrary base when -c 0 and could emit '-'.
+    // Columns whose call is '-' (the sample lacks this reference base) are dropped from the consensus and from
+    // both matrix files, so the matrices stay indexed by consensus position.
+    std::string consensus;
+    std::vector<std::unordered_map<char, double>> outScoring;
+    std::vector<std::unordered_map<char, int>> outCounts;
+    consensus.reserve(fasta.size());
+    size_t nMasked = 0, nDeleted = 0;
+    for (size_t i = 0; i < fasta.size(); ++i) {
+        const auto& cnt = (i < finalCountMatrix.size()) ? finalCountMatrix[i] : padCounts;
+        const char called = callBaseFromCounts(cnt, mode, covBase);
+        if (verbose_ && called != fasta[i]) {
+            std::cerr << "[keelime] column " << i << ": contig base '" << fasta[i] << "' -> '" << called << "'\n";
+        }
+        if (called == '-') { ++nDeleted; continue; }
+        if (called == 'N') ++nMasked;
+        consensus += called;
+        outScoring.push_back(i < finalScoringMatrix.size() ? finalScoringMatrix[i] : padScores);
+        outCounts.push_back(cnt);
     }
-	
-	for (size_t i = 0; i < fasta.size(); ++i) {
-	    char base = fasta[i];
-	    int maxCount = -1;
-	    char mostFrequentBase = 'N';
-	    int totalCount = 0;
-
-	    // Sum counts and determine most frequent base
-	    for (const auto& [b, count] : finalCountMatrix[i]) {
-	        totalCount += count;
-	        if (count > maxCount) {
-	            maxCount = count;
-	            mostFrequentBase = b;
-	        }
-	    }
-
-	    // Apply conBase threshold: mask with 'N' if total count is too low
-	    if (totalCount < covBase) {
-	        std::cerr << "Masking position " << i << " as 'N' due to low coverage ("
-	                  << totalCount << " < " << covBase << ")\n";
-	        fasta[i] = 'N';  // <-- Update the fasta sequence directly
-	        continue;        // Skip mismatch check if masked
-	    }
-
-	    // Check for mismatch
-	    if (base != mostFrequentBase) {
-	        std::cerr << "Mismatch at position " << i << ": "
-	                  << "sequence has '" << base
-	                  << "', but most frequent base is '" << mostFrequentBase << "'\n";
-	        // Optionally update to most frequent base:
-	        fasta[i] = mostFrequentBase;
-	    }
-
-	    std::cerr << "Total count at position " << i << " = " << totalCount << "\n";
-	}
-	
-	
+    std::cerr << "Consensus length " << consensus.size() << " (" << nMasked << " N, " << nDeleted << " deletion column(s) removed)\n";
 
     std::cerr << "... consensus sequence saved to " << outputfilename + "Consensus.fa.gz" << std::endl;
     std::string cons = outputfilename + "Consensus.fa";
-    saveToFastaGz(fasta, cons);
+    const std::string consHeader = "keelime_consensus_" + dbprefixS + " sample=" + samplename + " path=" + pathName + " mode=" + mode;
+    saveToFastaGz(consensus, cons, consHeader);
     std::string scores = outputfilename + "ProbabilityMatrix.tsv";
 	string counts = outputfilename + "CountMatrix.tsv";
-    printScoringMatrix(finalScoringMatrix, scores);
-	printCountMatrix(finalCountMatrix, counts);
+    printScoringMatrix(outScoring, scores);
+	printCountMatrix(outCounts, counts);
     std::cerr << "Probability matrix saved to " << scores << std::endl;
 	cerr << "Count matrix saved to " << counts << endl;
-
-
 
 
 return 0;

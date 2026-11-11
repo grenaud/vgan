@@ -26,14 +26,12 @@ using namespace vg::algorithms;
 using namespace google::protobuf;
 
 
-tuple<vector<NodeInfo *>, int, bdsg::HashGraph,vector<vector<bool>>, vector<string>> Euka::readPathHandleGraph (string & ogfilename, int n_threads, string &gbtwfilename, string &db_prefix,  vector<Clade *> * & clade_vec) {
+tuple<vector<NodeInfo *>, int, bdsg::HashGraph,vector<vector<bool>>, vector<string>> Euka::readPathHandleGraph (string & ogfilename, int n_threads, string &gbtwfilename, string &db_prefix,  vector<Clade *> * & clade_vec, bool build_node_path_matrix) {
 
     bdsg::HashGraph graph;
     graph.deserialize(ogfilename);
     const int minid = graph.min_node_id();
     const int maxid = graph.max_node_id();
-    // load gbwt graph file
-    auto gbwt_graph = vg::io::VPKG::load_one<gbwt::GBWT>(gbtwfilename);
     // create path support file 
     size_t N_nodes = graph.get_node_count();
 
@@ -51,7 +49,15 @@ tuple<vector<NodeInfo *>, int, bdsg::HashGraph,vector<vector<bool>>, vector<stri
 
 
 
-    vector<vector<bool>> node_path_matrix(N_nodes, vector<bool>(N_paths, false));
+    // [EUKA FIX] Only built when asked for (soibean checks that it is non-empty; nothing reads its contents). euka skips it:
+    // N_nodes x N_paths bits is ~5 GB for euka_db, and the GBWT is only loaded for it.
+    // NOTE (not changed, soibean/keelime behaviour kept): extract(path_id) returns GBWT node encodings (2*id+orientation)
+    // of GBWT sequence path_id, so this matrix does not hold real node x path memberships.
+    vector<vector<bool>> node_path_matrix;
+    if (build_node_path_matrix) {
+    // load gbwt graph file
+    auto gbwt_graph = vg::io::VPKG::load_one<gbwt::GBWT>(gbtwfilename);
+    node_path_matrix.assign(N_nodes, vector<bool>(N_paths, false));
 
     for (size_t path_id = 0; path_id < N_paths; ++path_id) {
         // Get the nodes in the path
@@ -72,22 +78,16 @@ tuple<vector<NodeInfo *>, int, bdsg::HashGraph,vector<vector<bool>>, vector<stri
         //cout << endl;
     
     }
+    } // end if build_node_path_matrix
 
     
     vector<NodeInfo *> nodevector;
     const int cladeid=0;
-    int nbpaths;
-    if (db_prefix == "soibean_db"){nbpaths = pathNames.size();}
-    else if (db_prefix == "euka_db"){nbpaths = pathNames.size();}
-    else{
-        for (int i = 1; i<clade_vec->size(); i+=6){
-            if(clade_vec->at(i)->name == db_prefix){
-                nbpaths = clade_vec->at(i)->noPaths;
-            }
-        }
-        
-
-    }
+    // [EUKA FIX] nbpaths was left uninitialised when db_prefix was neither soibean_db/euka_db nor a clade name, and
+    // NodeInfo allocates nbpaths bools per node (pathsgo) that euka/soibean/keelime never read (~40 GB for euka_db:
+    // ~6.9M nodes x ~5800 paths). No per-node path flags are allocated any more.
+    // OLD: int nbpaths; if (db_prefix == "soibean_db" || db_prefix == "euka_db"){nbpaths = pathNames.size();} else {nbpaths = clade noPaths;}
+    const int nbpaths = 0;
 
     ProgressBar p(maxid-minid);
     p.SetFrequencyUpdate(200);
@@ -100,10 +100,6 @@ tuple<vector<NodeInfo *>, int, bdsg::HashGraph,vector<vector<bool>>, vector<stri
         if (graph.has_node(i)) {
             const auto nodehandle = graph.get_handle(i);
             nodetoadd->seq = graph.get_sequence(nodehandle);
-        }
-        long unsigned int j;
-        for (j = 0; j < nbpaths; ++j) {
-            //nodetoadd->pathsgo[j] = node_path_matrix[i - 1][j];
         }
         nodevector.emplace_back(move(nodetoadd));
 

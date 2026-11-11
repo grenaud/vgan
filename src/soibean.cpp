@@ -2,6 +2,9 @@
 #include "soibean.h"
 #include <omp.h>
 #include <sys/wait.h>
+#include <unordered_set>
+#include <map>
+#include <limits>
 #include <vg/io/stream.hpp>
 #include <vg/io/vpkg.hpp>
 #include <vg/vg.pb.h>
@@ -89,7 +92,7 @@ string soibean::usage(const std::string& cwdProg) const {
         "\tvgan soibean -fq1 [input.fq.gz] --dbprefix [taxon name] -o [output prefix]\n"
         "\n"+
         "Damage example:\n"+
-        "\tvgan soibean -fq1 [input.fq.gz] --dbprefix [taxon name] -o [output prefix] --deam5p ../share/damageProfiles/dhigh5.prof --deam3p ../share/damageProfiles/dhigh3.prof\n"
+        "\tvgan soibean -fq1 [input.fq.gz] --dbprefix [taxon name] -o [output prefix] --deam5p ../share/vgan/damageProfiles/dhigh5.prof --deam3p ../share/vgan/damageProfiles/dhigh3.prof\n"
         "\n"+
         "User defined MCMC:\n"+
         "\tvgan soibean -fq1 [input.fq.gz] --dbprefix [taxon name] -o [output prefix] --iter 1000000 --burnin 100000 -k 3\n"
@@ -102,12 +105,13 @@ string soibean::usage(const std::string& cwdProg) const {
         "  -o [STR]                    Output file prefix (default: beanOut) "+"\n"+
         "  -fq1 <filename>             Specify the input FASTQ file (single-end or first pair)\n" +
         "  -fq2 <filename>             Specify the input FASTQ file (second pair)\n" +
-        "  -g <filename>               Specify the input GAM file (SAFARI output)\n" +
+        "  -g <filename>               Specify an input GAM file instead of FASTQ (e.g. SAFARI output)\n" +
         "  -t <threads>                Specify the number of threads to use (default: 1)\n" +
         "  -z <directory>              Specify the temporary directory for intermediate files (default: /tmp/)\n" +
         "  -i                          Enable interleaved input mode\n" +
-        " -M <filename>                Specify an alternative minimizer index (default: <prefix>.rec.min) \n"+
-        " -P [int]                     Penalty for unsupported paths (default: 7) \n"+
+        "  -M <prefix>                 Alternative minimizer index <soibean_dir>/<prefix>.min (default: <soibean_dir>/<dbprefix>.min)\n"+
+        "  -P [INT]                    Penalty for unsupported paths (default: 7)\n"+
+        "  -l [INT]                    Number of clade entries per taxon read from soibean_db.clade (default: 5)\n"+
 
         "Damage options:"+"\n"+
         "  --deam5p [.prof]            5p deamination frequency for eukaryotic species (default: no damage)"+"\n"+
@@ -119,11 +123,13 @@ string soibean::usage(const std::string& cwdProg) const {
         "  --chains [INT]              Define the number of chains for the MCMC (default: 4)\n" +
         "  --iter [INT]                Define the number of iterations for the MCMC (default: 500.000)\n" +
         "  --burnin [INT]              Define the burn-in period for the MCMC (default: 75.000)\n"+
-        "  --randStart [bool]          Set to get random starting nodes in the tree instead of the signature nodes (default: false)\n"+
+        "  --randStart                 Use random starting nodes in the tree instead of the signature nodes (default: off)\n"+
         "  -k [INT]                    User defined value of k (k = number of expected sources) (default: not defined)\n"+
+        "  --max-fallback-sources [INT] If no path is the unique best hit of >=1% of the reads, start from at most this many\n"+
+        "                              paths (those with the most unique best hits) (default: 5)\n"+
 
         "Additional output options:\n" +
-        " --alignment-detail [bool]    Additional TSV file with all match alignment information to identify SNPs (default: false)\n"+
+        " --alignment-detail           Additional TSV file with all match alignment information to identify SNPs (default: off)\n"+
         " --pathThres [INT]            Reports all matches in additional TSV file for nodes with a number of paths less or equal to the threshold set (default: all paths)\n";
 }
 ///////////// Begin of function storage - temporary ////////////////////////////
@@ -192,7 +198,8 @@ double soibean::calculateRhat(const std::vector<double>& means, const std::vecto
     for (int i = 0; i < numChains; ++i) {
         B += std::pow(means[i] - grandMean, 2);
     }
-    B *= chainLength / (numChains - 1);
+    // [FIX 10] was  B *= chainLength / (numChains - 1);  i.e. integer division
+    B *= static_cast<double>(chainLength) / static_cast<double>(numChains - 1);
 
     // Compute R-hat
     double varEstimate = ((chainLength - 1.0) * W + B) / chainLength;
@@ -202,6 +209,66 @@ double soibean::calculateRhat(const std::vector<double>& means, const std::vecto
 }
 
 
+
+// [FIX 8] Match every tree node name to exactly one graph path name and re-key each read's pathMap / supportMap / detailMap /
+// mostProbPath from graph path names to tree node names (see the call site in soibean::run). Throws with a clear message
+// when a tree name matches no path or several paths, or when two tree nodes match the same path.
+static void resolve_tree_path_names(spidir::Tree &tree, const vector<string> &graphPathNames, vector<AlignmentInfo*>* gam)
+{
+    unordered_set<string> graphNameSet(graphPathNames.begin(), graphPathNames.end());
+    unordered_map<string, string> graphToTree;
+    for (int j = 0; j < tree.nodes.size(); ++j) {
+        const string treeName = tree.nodes[j]->longname;
+        string match;
+        if (graphNameSet.count(treeName)) {
+            match = treeName;
+        } else {
+            size_t n_candidates = 0;
+            for (const auto &p : graphPathNames) {
+                if (p.size() > treeName.size() && p.compare(0, treeName.size(), treeName) == 0) {
+                    match = p;
+                    ++n_candidates;
+                }
+            }
+            if (n_candidates != 1) {
+                throw runtime_error("[soibean] Tree node '" + treeName + "' matches " + to_string(n_candidates) +
+                                    " graph paths (expected exactly one, by full name or as a name prefix). The tree and the graph do not belong together.");
+            }
+        }
+        if (!graphToTree.emplace(match, treeName).second) {
+            throw runtime_error("[soibean] Graph path '" + match + "' matches two tree nodes ('" + graphToTree[match] + "' and '" + treeName + "').");
+        }
+    }
+    if (graphToTree.size() != graphPathNames.size()) {
+        throw runtime_error("[soibean] " + to_string(graphPathNames.size() - graphToTree.size()) + " graph path(s) have no node in the tree.");
+    }
+
+    auto toTree = [&](const string &graphName) -> const string& {
+        auto it = graphToTree.find(graphName);
+        if (it == graphToTree.end()) {
+            throw runtime_error("[soibean] Path '" + graphName + "' from the alignments is not in the tree.");
+        }
+        return it->second;
+    };
+
+    for (auto *read : *gam) {
+        unordered_map<string, double> pathMap;
+        unordered_map<string, bool> supportMap;
+        unordered_map<string, vector<vector<AlignmentInfo::BaseInfo>>> detailMap;
+        pathMap.reserve(read->pathMap.size());
+        supportMap.reserve(read->supportMap.size());
+        detailMap.reserve(read->detailMap.size());
+        for (auto &kv : read->pathMap)    { pathMap.emplace(toTree(kv.first), kv.second); }
+        for (auto &kv : read->supportMap) { supportMap.emplace(toTree(kv.first), kv.second); }
+        for (auto &kv : read->detailMap)  { detailMap.emplace(toTree(kv.first), std::move(kv.second)); }
+        read->pathMap.swap(pathMap);
+        read->supportMap.swap(supportMap);
+        read->detailMap.swap(detailMap);
+        for (auto &name : read->mostProbPath) {
+            name = toTree(name);
+        }
+    }
+}
 
 const int soibean::run(int argc, char *argv[], const string & cwdProg)
 {
@@ -230,10 +297,9 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
   bool specifiedk = false;
   double con = 0.0;
   int k = 1;
-  size_t cutk = 0;
+  // OLD (unused): size_t cutk = 0;  bool saf = false;  bool safari = false;
+  size_t maxFallbackSources = 5;   // [FIX 11] cap on the number of starting sources in the "no signature path" fallback
   string altMin = "soibean_db";
-  bool saf = false;
-  bool safari = false;
   int PATHTHRES = 500;
   int PENALTY = 7; 
   bool getDetail = false;
@@ -392,9 +458,11 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
             getDetail = true;
             continue;
         }
-        if(string(argv[i]) == "-S" || string(argv[i]) == "--SAFARI"){
-            saf = argv[i+1];
-            safari = false;
+        // OLD: -S/--SAFARI was parsed (its value assigned to a bool) and never used; removed. A SAFARI GAM can be given with -g.
+        if(string(argv[i]) == "--max-fallback-sources"){
+            const int v = stoi(argv[i+1]);
+            if (v < 1) {throw runtime_error("[soibean] --max-fallback-sources must be at least 1");}
+            maxFallbackSources = static_cast<size_t>(v);
             continue;
         }
 
@@ -543,17 +611,7 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
     
     /////////////////////////////////////////////////////////////////////////////////
     
-    bool entire_graph = false;
-    double taxaMu = 0.0;
-    if(dbprefixS == "soibean_db"){
-        entire_graph = true;
-    }else{
-        for (int i = 1; i<clade_vec->size(); i+=6){
-            if(clade_vec->at(i)->name == dbprefixS){
-                taxaMu = clade_vec->at(i)->dist;
-            }
-        }
-    }
+    // OLD (unused): entire_graph / taxaMu were computed here and never read.
 
     auto gam = analyse_GAM(graph,fifo_A,clade_vec,nodevector, nodepaths, path_names, qscore_vec, false, minid, PATHTHRES, PENALTY ,getDetail, outputfilename ,false, dmg.subDeamDiNuc);
     
@@ -609,6 +667,12 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
         throw runtime_error("The number of tree nodes and paths in the graph is unequal. Unable to proceed. Exiting...");
     }
 
+    // [FIX 8] analyse_GAM keys every per-read map by the FULL graph path name. The MCMC and the signature search look reads up
+    // by the tree's node names (spidir longname), which may be shortened versions of the path names. Map every tree node to
+    // exactly one graph path (exact name, else the unique path whose name starts with the tree name) and re-key the per-read
+    // maps to the tree names, so every later lookup uses one consistent name and nothing is silently default-inserted.
+    resolve_tree_path_names(taxatree, path_names, gam);
+
     MCMC mcmc;
 
     std::string freqFilename = sbdir+"soibean_db.baseFreq"; 
@@ -637,6 +701,11 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
             freqs['T'] = t;
             break; // Exit the loop once the match is found
         }
+    }
+    // [FIX 12] a taxon missing from soibean_db.baseFreq left all frequencies at 0, so the HKY terms became NaN and the MCMC died
+    // with "HKY is invalid" much later.
+    if (freqs['A'] + freqs['C'] + freqs['G'] + freqs['T'] <= 0.0) {
+        throw runtime_error("[soibean] No base frequencies for '" + searchName + "' in " + freqFilename + ". Unable to proceed.");
     }
 
     
@@ -680,34 +749,47 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
     
         //cout << freqs['M'] << endl;
         vector<pair<string, int>> freqVec(frequencies.begin(), frequencies.end());
+        // ties broken by name so the order (and hence the chosen sources) does not depend on unordered_map iteration order
         sort(freqVec.begin(),freqVec.end(), [](const auto & a, const auto & b){
-            return a.second > b.second;
+            return a.second > b.second || (a.second == b.second && a.first < b.first);
         });
-        
-       
+
+        // [FIX 8] find() instead of operator[]: an unknown name used to become tree node 0 silently
+        auto treeNodeOf = [&](const string &pathName) {
+            auto it = pathToTreeNode.find(pathName);
+            if (it == pathToTreeNode.end()) {
+                throw runtime_error("[soibean] Path '" + pathName + "' has no node in the tree.");
+            }
+            return it->second;
+        };
+
         double thres = gam->size()*0.01;
         //cout << thres << endl;
         for (const auto & pair : freqVec)
         {
             if(pair.second >= thres) {
-                sigNodes.emplace_back(pathToTreeNode[pair.first]);
+                sigNodes.emplace_back(treeNodeOf(pair.first));
                 sigPaths.emplace_back(pair.first);
             }
 
         }
 
-        if(cutk > 0){
-            sigNodes.resize(cutk);
-            sigPaths.resize(cutk);
-        }
+        // OLD (cutk was always 0): if(cutk > 0){ sigNodes.resize(cutk); sigPaths.resize(cutk); }
 
         if(sigNodes.empty()){
-            for (const auto & pair : freqVec)
+            // [FIX 11] This fallback used to turn EVERY path that was the unique best hit of at least one read into a source, and
+            // the loop below runs the MCMC for every k from 1 to that number (e.g. 15 paths with a few reads each -> k = 1..15,
+            // each with all chains). Only the maxFallbackSources paths with the most unique best hits are kept now (freqVec is
+            // sorted by that count): they are the best-supported candidates, and the per-k runs still let the user compare k.
+            cerr << "No signature node-sets could be identified. Rerunning with no minimum threshold..." << endl;
+            if (freqVec.size() > maxFallbackSources) {
+                cerr << "[soibean] Warning: " << freqVec.size() << " paths are the unique best hit of at least one read; only the "
+                     << maxFallbackSources << " with the most reads are used as starting sources (see --max-fallback-sources)." << endl;
+            }
+            for (size_t f = 0; f < freqVec.size() && f < maxFallbackSources; ++f)
             {
-                cerr << "No signature node-sets could be identified. Rerunning with no minimum threshold..." << endl;
-                sigNodes.emplace_back(pathToTreeNode[pair.first]);
-                sigPaths.emplace_back(pair.first);
-                
+                sigNodes.emplace_back(treeNodeOf(freqVec[f].first));
+                sigPaths.emplace_back(freqVec[f].first);
             }
             if (sigNodes.empty()){
                 k = 3;
@@ -732,6 +814,10 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
                  }
             }else{
                  sigNodes = soibean::generateRandomNumbers(probMatrix[0].size(), sigPaths.size());
+                 // keep sigPaths in step with the new random sigNodes (they were left at the signature paths)
+                 for(size_t i = 0; i < sigNodes.size(); ++i) {
+                     sigPaths[i] = taxatree.nodes[sigNodes[i]]->longname;
+                 }
             }
             cerr << "Random starting nodes: ";
             
@@ -753,13 +839,16 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
         std::vector<int> subVector(sigNodes.begin(), sigNodes.begin() + i + 1);
 
         double logLike = 0.0L;
-        double freq = log(1.0/sigNodes.size());
-        if (sigPaths.size() == 1){
+        // equal proportions over the sources of THIS run (subVector), not over all signature nodes; .at() so a missing name
+        // throws instead of inserting 0. (Only the printed starting value: the MCMC recomputes the likelihood at iteration 0.)
+        // OLD: double freq = log(1.0/sigNodes.size());   if (sigPaths.size() == 1){ ... read->pathMap[sigPaths[i]] ... }
+        double freq = log(1.0/subVector.size());
+        if (subVector.size() == 1){
 
 
             for (const auto &read :*(gam))
             {
-                logLike += read->pathMap[sigPaths[i]];
+                logLike += read->pathMap.at(sigPaths[0]);
             }
             cerr << "Initial log-likelihood: " << logLike << endl;
 
@@ -768,10 +857,10 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
             for (const auto &read :*(gam))
             {
 
-                double inter = freq + read->pathMap[sigPaths[0]];
+                double inter = freq + read->pathMap.at(sigPaths[0]);
                 for (int j = 1; j<subVector.size(); ++j)
                 {
-                    inter = oplusInitnatl(inter, (freq + read->pathMap[sigPaths[j]]));
+                    inter = oplusInitnatl(inter, (freq + read->pathMap.at(sigPaths[j])));
                 
                 }
                 logLike += inter;
@@ -799,13 +888,18 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
         {
 
             std::ofstream diagnostics;
-            // This map will store the vectors of statistics for all chains, with branch names as keys
-            unordered_map<string, vector<vector<vector<double>>>> branchStatsMap;
+            // [FIX 13] Statistics are stored per (branch, chain index). The old code kept a vector per branch with one entry per chain
+            // in which the branch occurred, took the number of chains from whichever branch came first in the map and then
+            // indexed every branch's vector with 0..numChains-1: out of bounds (and written to) as soon as chains visited
+            // different branches, which is the normal case since chains 1.. start at random nodes. processMCMCiterations also
+            // inserted an empty entry for every branch visited, which got made-up statistics (all 1.0). Now R-hat is computed
+            // over the chains in which the branch is a source's placement; with fewer than two such chains it is reported as NA.
+            std::map<string, std::map<unsigned int, vector<double>>> branchStatsMap;   // branch -> chain -> {meanProp, varProp, meanPos, varPos}
             unsigned int chainIndex = 0;
             vector<double> chainLogLikes; 
-            // Open diagnostics file for this chain
-            diagnostics.open(num + "Diagnostics" + to_string(subVector.size()) + to_string(chainIndex) + ".txt");
-            diagnostics << "Source\tHighest log-likelihood\tfor chain\tRhat for the proportion estimate\tRhat for the branch position estimate" << endl;
+            // OLD: diagnostics.open(num + "Diagnostics" + to_string(subVector.size()) + to_string(chainIndex) + ".txt");   (always ...0.txt)
+            diagnostics.open(num + "Diagnostics" + to_string(subVector.size()) + ".txt");
+            diagnostics << "Source\tHighest log-likelihood\tfor chain\tRhat for the proportion estimate\tRhat for the branch position estimate\tChains with this placement" << endl;
             // Iterate over each chain
             for (auto& chainVec : MCMCiterationsVec) {
                 
@@ -824,121 +918,86 @@ const int soibean::run(int argc, char *argv[], const string & cwdProg)
                 // Process the MCMC iterations to get the statistics map for this chain
                 pair<unordered_map<string, vector<vector<double>>>, double> intermStatsMapPair = mcmc.processMCMCiterations(chainiter, subVector.size(), num, chainIndex, taxatreePtr, leafcounter);
 
-                unordered_map<string, vector<vector<double>>> intermStatsMap = intermStatsMapPair.first;
+                const unordered_map<string, vector<vector<double>>> &intermStatsMap = intermStatsMapPair.first;
                 chainLogLikes.emplace_back(intermStatsMapPair.second);
-                // For each branch name, add the current chain's statistics vector to the main map
                 for (const auto& branchStat : intermStatsMap) {
                     const auto& branchName = branchStat.first;
-                    const auto& statsForCurrentChain = branchStat.second;
-
-                    // Ensure that we have a vector to store the stats for this branch
-                    if (branchStatsMap.find(branchName) == branchStatsMap.end()) {
-                        branchStatsMap[branchName] = vector<vector<vector<double>>>();
+                    const auto& statsForCurrentChain = branchStat.second;   // one entry per source slot placed on this branch
+                    if (statsForCurrentChain.empty() || statsForCurrentChain[0].size() < 4) {
+                        continue;
                     }
-
-                    // Add the stats for the current chain to the corresponding branch in the map
-                    branchStatsMap[branchName].emplace_back(statsForCurrentChain);
-                    //cerr << "Chain " << chainIndex << " " << branchName << endl;
+                    if (statsForCurrentChain.size() > 1) {
+                        std::cerr << "Warning: " << statsForCurrentChain.size() << " sources of chain " << chainIndex << " have their main placement on branch "
+                                  << branchName << "; the R-hat for this branch uses the first of them." << std::endl;
+                    }
+                    branchStatsMap[branchName].emplace(chainIndex, statsForCurrentChain[0]);
                 }
 
                 chainIndex++;
             }
         
 
-               // Now, calculate R-hat statistics for each branch across all chains
-                int numChains = branchStatsMap.begin()->second.size(); // Assuming all branches have stats for the same number of chains
-                int chainLength = iter - burnin; // Assume all chains have the same length
+                // Now, calculate R-hat statistics for each branch across the chains that placed a source on it
+                const int chainLength = static_cast<int>(iter) - static_cast<int>(burnin);
 
                 if (chainLength <= 0) {
                     std::cerr << "Warning: Chain length is zero or negative. Ensure iter is greater than burnin." << std::endl;
                 }
 
-                // Iterate over each branch
-                int source_idx = 0;
+                // Highest log-likelihood over all chains, and the chain it came from
+                double maxLogLike = chainLogLikes.empty() ? -std::numeric_limits<double>::infinity() : chainLogLikes[0];
+                int maxIndex = 0;
+                for (int h = 0; h < (int)chainLogLikes.size(); ++h) {
+                    if (chainLogLikes[h] > maxLogLike) {
+                        maxLogLike = chainLogLikes[h];
+                        maxIndex = h;
+                    }
+                }
+
                 for (const auto& branchStat : branchStatsMap) {
                     const auto& branchName = branchStat.first;
-                    auto allChainStats = branchStat.second;
+                    const auto& perChain = branchStat.second;
 
-                    // Check if allChainStats is empty for this branch
-                    if (allChainStats.empty()) {
-                        std::cerr << "Warning: All chains vector is empty for branch " << branchName 
-                                  << ". Using default values of 1.0." << std::endl;
-                        allChainStats.push_back({{1.0, 1.0, 1.0, 1.0}});
+                    std::vector<double> Propmeans, Propvariances, Posmeans, Posvariances;
+                    for (const auto& chainStat : perChain) {
+                        Propmeans.push_back(chainStat.second[0]);
+                        Propvariances.push_back(chainStat.second[1]);
+                        Posmeans.push_back(chainStat.second[2]);
+                        Posvariances.push_back(chainStat.second[3]);
                     }
 
-                    std::vector<double> Propmeans(numChains, 1.0);
-                    std::vector<double> Propvariances(numChains, 1.0);
-                    std::vector<double> Posmeans(numChains, 1.0);
-                    std::vector<double> Posvariances(numChains, 1.0);
-
-                    // Collect the statistics for each chain for this branch
-                    for (int chain = 0; chain < numChains; ++chain) {
-                        // If the current chain's stats vector is empty, initialize with default values
-                        if (allChainStats[chain].empty()) {
-                            std::cerr << "Warning: Chain data is empty for branch " << branchName << " in chain " << chain 
-                                      << ". Using default values of 1.0." << std::endl;
-                            allChainStats[chain] = {{1.0, 1.0, 1.0, 1.0}};
+                    string PropRhatStr = "NA";
+                    string PosRhatStr = "NA";
+                    if (perChain.size() < 2) {
+                        std::cerr << "Warning: branch " << branchName << " is a source placement in " << perChain.size() << " of " << chains
+                                  << " chain(s); R-hat needs at least two chains and is reported as NA." << std::endl;
+                    } else {
+                        // Calculate R-hat for proportions
+                        double PropRhat = soibean::calculateRhat(Propmeans, Propvariances, chainLength);
+                        if (isnan(PropRhat)) {
+                            std::cerr << "Warning: R-hat for the proportion estimate is NaN for branch " << branchName 
+                                      << " due to handling a single source." << std::endl;
+                        } else if (PropRhat > 1.05) {
+                            std::cerr << "Warning: R-hat for proportion of branch " << branchName 
+                                      << " is above 1.05, indicating that the chains have not converged for the parameter." << std::endl;
                         }
 
-                        // Check if the stats vector for this chain has fewer than 4 values and fill in with default values if necessary
-                        if (allChainStats[chain][0].size() < 4) {
-                            std::cerr << "Warning: Chain statistics for branch " << branchName << " are incomplete for chain " 
-                                      << chain << ". Filling with default values of 1.0." << std::endl;
-                            allChainStats[chain][0].resize(4, 1.0);
+                        // Calculate R-hat for positions
+                        double PosRhat = soibean::calculateRhat(Posmeans, Posvariances, chainLength);
+                        if (isnan(PosRhat)) {
+                            std::cerr << "Warning: R-hat cannot be computed for branch " << branchName 
+                                      << ". The value for the parameter is identical in every iteration." << std::endl;
+                        } else if (PosRhat > 1.05) {
+                            std::cerr << "Warning: R-hat for position of branch " << branchName 
+                                      << " is above 1.05, indicating that the chains have not converged for the parameter." << std::endl;
                         }
-
-                        // Assign statistics from allChainStats
-                        Propmeans[chain] = allChainStats[chain][0][0];
-                        Propvariances[chain] = allChainStats[chain][0][1];
-                        Posmeans[chain] = allChainStats[chain][0][2];
-                        Posvariances[chain] = allChainStats[chain][0][3];
-                    }
-
-                    // Check for an empty chainLogLikes vector and initialize with a default value if empty
-                    if (chainLogLikes.empty()) {
-                        std::cerr << "Warning: Chain log-likelihoods vector is empty. Using a default value of 1.0." << std::endl;
-                        chainLogLikes.push_back(1.0);
-                    }
-
-                    // Find the maximum log-likelihood value in chainLogLikes
-                    double maxLogLike = chainLogLikes[0];
-                    int maxIndex = 0;
-                    for (int h = 0; h < chainLogLikes.size(); ++h) {
-                        if (chainLogLikes[h] > maxLogLike) {
-                            maxLogLike = chainLogLikes[h];
-                            maxIndex = h;
-                        }
-                    }
-
-                    // Calculate R-hat for proportions
-                    double PropRhat = soibean::calculateRhat(Propmeans, Propvariances, chainLength);
-                    if (isnan(PropRhat)) {
-                        std::cerr << "Warning: R-hat for the proportion estimate is NaN for branch " << branchName 
-                                  << " due to handling a single source." << std::endl;
-                    } else if (PropRhat == -1) {
-                        std::cerr << "Warning: The R-hat cannot be computed for a single chain." << std::endl;
-                    } else if (PropRhat > 1.05) {
-                        std::cerr << "Warning: R-hat for proportion of branch " << branchName 
-                                  << " is above 1.05, indicating that the chains have not converged for the parameter." << std::endl;
-                    }
-
-                    // Calculate R-hat for positions
-                    double PosRhat = soibean::calculateRhat(Posmeans, Posvariances, chainLength);
-                    if (isnan(PosRhat)) {
-                        std::cerr << "Warning: R-hat cannot be computed for branch " << branchName 
-                                  << ". The value for the parameter is identical in every iteration." << std::endl;
-                    } else if (PosRhat == -1) {
-                        std::cerr << "Warning: The R-hat cannot be computed for a single chain." << std::endl;
-                    } else if (PosRhat > 1.05) {
-                        std::cerr << "Warning: R-hat for position of branch " << branchName 
-                                  << " is above 1.05, indicating that the chains have not converged for the parameter." << std::endl;
+                        PropRhatStr = to_string(PropRhat);
+                        PosRhatStr = to_string(PosRhat);
                     }
 
                     // Write the R-hat statistics for this branch to the diagnostics file
-                    diagnostics << branchName << '\t' << maxLogLike << '\t' << maxIndex << '\t' << PropRhat << '\t' << PosRhat << std::endl;
-                    source_idx++;
-
-
+                    diagnostics << branchName << '\t' << maxLogLike << '\t' << maxIndex << '\t' << PropRhatStr << '\t' << PosRhatStr << '\t'
+                                << perChain.size() << '/' << chains << std::endl;
             }
         }
 
