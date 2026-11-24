@@ -1,151 +1,112 @@
 #!/bin/bash
+# Build the per-taxon soibean graph + giraffe indexes from soibean_db.og, for vgan built against vg v1.75/1.76
+# (vgan is pinned to vg 6193310e3; vg v1.76.0/v1.76.1 use the same libbdsg/gbwt/gbwtgraph, i.e. identical
+# .dist/.gbz/.gbwt/.min/HashGraph formats). Install e.g. with:  mamba create -p <env> -c conda-forge -c bioconda vg=1.76.1
+#
+# Old version (vg v1.44) notes: `vg gbwt -g X.gg -G X.gfa` changed meaning, `vg convert -o` wrote ODGI (no longer
+# readable), and no .giraffe.gbz was built although vgan maps with `-Z <taxon>.giraffe.gbz`.
+set -euo pipefail
 
-# Function to show help
 show_help() {
-    echo "Usage: $0 <taxon_name> [options]"
-    echo ""
-    echo "First argument must be the taxon name."
-    echo "Then, options can be specified."
-    echo ""
-    echo "Options:"
-    echo "  -h, --help           Show this help message"
-    echo "  --vg-path <path>     Specify the VG executable path (optional)"
-    echo ""
-    echo "Example:"
-    echo "$0 Ursidae --vg-path /usr/local/bin/"
+    cat <<EOF
+Usage: $0 <taxon_name> [options]
+       $0 taxa [options]            list the taxa available in soibean_db.clade
+
+Options:
+  --vg-path <path>     vg executable or directory containing it (default: vg on PATH)
+  --db-dir <dir>       directory with soibean_db.og and soibean_db.clade (default: this script's directory)
+  --out-dir <dir>      where to write <taxon>.* (default: --db-dir)
+  -t, --threads <n>    threads for indexing (default: 4)
+  -f, --force          overwrite existing <taxon>.* files
+  -h, --help           show this help
+
+Writes <taxon>.vg, <taxon>.og (HashGraph), <taxon>.gbwt, <taxon>.giraffe.gbz, <taxon>.dist, <taxon>.min (k=20, w=10).
+Example: $0 Ursidae --vg-path /path/to/env/bin -t 8
+EOF
 }
 
-# Function to check for vg binary or download it
-find_or_download_vg_binary() {
-    # If a VG path is specified, check if 'vg' exists there.
-    if [[ -n "$VG_EXECUTABLE_PATH" ]]; then
-        # Append "/vg" if the path does not end with it, assuming it's a directory.
-        if [[ ! "$VG_EXECUTABLE_PATH" =~ vg$ ]]; then
-            VG_EXECUTABLE_PATH="${VG_EXECUTABLE_PATH}/vg"
-        fi
-        # Check if the vg binary exists and is executable.
-        if [[ ! -x "$VG_EXECUTABLE_PATH" ]]; then
-            echo "VG executable not found at $VG_EXECUTABLE_PATH. Downloading..."
-            # Download directly to the specified path (considering VG_EXECUTABLE_PATH includes '/vg').
-            wget -O "$VG_EXECUTABLE_PATH" https://github.com/vgteam/vg/releases/download/v1.44.0/vg
-            chmod +x "$VG_EXECUTABLE_PATH"
-            echo "VG executable downloaded to: $VG_EXECUTABLE_PATH"
-        else
-            echo "Using VG executable found at $VG_EXECUTABLE_PATH"
-        fi
-    else
-        # No VG path specified, check the current working directory.
-        if [[ -x "./vg" ]]; then
-            VG_EXECUTABLE_PATH="./vg"
-            echo "Using VG executable found in the current directory."
-        else
-            echo "VG executable not found in the current directory. Downloading..."
-            VG_EXECUTABLE_PATH="./vg"
-            wget -O "$VG_EXECUTABLE_PATH" https://github.com/vgteam/vg/releases/download/v1.44.0/vg
-            chmod +x "$VG_EXECUTABLE_PATH"
-            echo "VG executable downloaded to the current directory."
-        fi
-    fi
-}
+SCRIPT_DIR=$(readlink -f "$(dirname "$0")")
+VG=""; DB_DIR="$SCRIPT_DIR"; OUT_DIR=""; THREADS=4; FORCE=0; TAXON=""
 
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) show_help; exit 0 ;;
+        --vg-path) VG="${2:?--vg-path needs a value}"; shift 2 ;;
+        --db-dir)  DB_DIR="${2:?--db-dir needs a value}"; shift 2 ;;
+        --out-dir) OUT_DIR="${2:?--out-dir needs a value}"; shift 2 ;;
+        -t|--threads) THREADS="${2:?--threads needs a value}"; shift 2 ;;
+        -f|--force) FORCE=1; shift ;;
+        -*) echo "Unknown option: $1" >&2; show_help; exit 1 ;;
+        *) if [[ -z "$TAXON" ]]; then TAXON="$1"; shift; else echo "Unexpected argument: $1" >&2; exit 1; fi ;;
+    esac
+done
+[[ -n "$TAXON" ]] || { show_help; exit 1; }
+OUT_DIR="${OUT_DIR:-$DB_DIR}"
+CLADE_FILE="$DB_DIR/soibean_db.clade"
+DB_OG="$DB_DIR/soibean_db.og"
 
-# Check for help option
-if [[ "$1" == "-h" || "$1" == "--help" ]]; then
-    show_help
+[[ -f "$CLADE_FILE" ]] || { echo "Error: $CLADE_FILE not found." >&2; exit 1; }
+
+if [[ "$TAXON" == "taxa" ]]; then
+    awk '{print $2}' "$CLADE_FILE"
     exit 0
 fi
 
-input_name="$1" # The first argument is always the input/taxa name.
-shift # Remove the first argument so we can process the rest.
+# --- vg executable ---------------------------------------------------------------
+if [[ -n "$VG" && -d "$VG" ]]; then VG="$VG/vg"; fi
+if [[ -z "$VG" ]]; then VG=$(command -v vg || true); fi
+[[ -n "$VG" && -x "$VG" ]] || { echo "Error: no vg executable found (use --vg-path; needs vg v1.76.x, e.g. bioconda vg=1.76.1)." >&2; exit 1; }
+VG_VERSION=$("$VG" version 2>/dev/null | grep -o 'v[0-9]\+\.[0-9]\+\.[0-9]\+' | head -1 || true)
+echo "Using $VG ($VG_VERSION)"
+case "$VG_VERSION" in
+    v1.76.*) ;;
+    *) echo "Warning: vgan's index formats were verified with vg v1.76.x (same libraries as vgan's pinned vg); $VG_VERSION may write incompatible .dist/.gbz files." >&2 ;;
+esac
 
-# Initialize VG_EXECUTABLE_PATH variable with an empty value indicating not set.
-VG_EXECUTABLE_PATH=""
-
-# Now process the rest of the arguments for options.
-while [[ "$1" =~ ^- ]]; do
-    case "$1" in
-        --vg-path)
-            shift # Move past the option to get its value.
-            VG_EXECUTABLE_PATH="$1"
-            # Ensure the path ends with "vg" or is a directory.
-            if [[ ! "$VG_EXECUTABLE_PATH" == */vg && ! -d "$VG_EXECUTABLE_PATH" ]]; then
-                VG_EXECUTABLE_PATH="$VG_EXECUTABLE_PATH/vg"
-            fi
-            ;;
-        *)
-            show_help
-            exit 1
-            ;;
-    esac
-    shift # Move to the next option.
-done
-
-# Call the function to check for the VG executable or download it.
-find_or_download_vg_binary
-
-echo "Processing input name: $input_name"
-
-SCRIPT_DIR=$(readlink -f "$(dirname "$0")")
-
-
-CLADE_FILE="${SCRIPT_DIR}/soibean_db.clade"
-# Check for the soibean_db.clade file, download if not exists
-if [ ! -f "$CLADE_FILE" ]; then
-    echo "soibean_db.clade file not found. Downloading..."
-    wget -nc --recursive --no-parent -P "${SCRIPT_DIR}" ftp://ftp.healthtech.dtu.dk:/public/soibean_files/soibean_db.clade
-    mv ftp.healthtech.dtu.dk/public/soibean_files/soibean_db.clade ${SCRIPT_DIR} 
-    rm -r ftp.healthtech.dtu.dk/public/soibean_files/
-else
-    echo ""
+# --- taxon node range (exact match on the name column) -----------------------------
+read -r START END < <(awk -v t="$TAXON" '$2==t{print $5, $6; exit}' "$CLADE_FILE") || true
+if ! [[ "${START:-}" =~ ^[0-9]+$ && "${END:-}" =~ ^[0-9]+$ ]]; then
+    echo "Error: taxon '$TAXON' not found in $CLADE_FILE (list them with: $0 taxa)." >&2; exit 1
 fi
+echo "Taxon $TAXON: soibean_db node range $START:$END"
 
-# Subcommand for reading the second column
-if [[ $1 == "taxa" ]]; then
-  while IFS=' ' read -r -a array
-  do
-    echo "${array[1]}"
-  done < "${SCRIPT_DIR}/soibean_db.clade"
-  exit 0
-fi
-
-
-fifth_element=""
-sixth_element=""
-
-while IFS= read -r line
-do
-  if echo "$line" | grep -q "${input_name}"; then
-    set -- $line
-    fifth_element=$5
-    sixth_element=$6
-    echo "5th element: $fifth_element"
-    echo "6th element: $sixth_element"
-    break
-  fi
-done < "${SCRIPT_DIR}/soibean_db.clade"
-
-# Check that both elements are numbers
-if ! [[ $fifth_element =~ ^[0-9]+$ ]] || ! [[ $sixth_element =~ ^[0-9]+$ ]]; then
-  echo "5th and 6th elements are not both numbers"
-  exit 1
-fi
-
-if [[ -z "$fifth_element" || -z "$sixth_element" ]]; then
-    echo "Name not found in the file or the line doesn't have at least 6 elements"
+[[ -f "$DB_OG" ]] || { echo "Error: $DB_OG not found." >&2; exit 1; }
+if ! "$VG" stats -N "$DB_OG" > /dev/null 2>&1; then
+    echo "Error: vg cannot read $DB_OG. If it is the old ODGI-format file, convert it once with an old vg (e.g. v1.44):" >&2
+    echo "       vg convert -a soibean_db.og > soibean_db.hg && mv soibean_db.hg soibean_db.og" >&2
     exit 1
 fi
 
-$VG_EXECUTABLE_PATH chunk -r ${fifth_element}:${sixth_element} -x ${SCRIPT_DIR}/soibean_db.og > ${SCRIPT_DIR}/${input_name}_pre.vg
-echo "Subgraph created!"
-echo "Building indexing files for subgraph ... "
-$VG_EXECUTABLE_PATH mod -X 5 ${SCRIPT_DIR}/${input_name}_pre.vg > ${SCRIPT_DIR}/${input_name}.vg
-$VG_EXECUTABLE_PATH snarls ${SCRIPT_DIR}/${input_name}.vg > ${SCRIPT_DIR}/${input_name}.snarls
-$VG_EXECUTABLE_PATH view ${SCRIPT_DIR}/${input_name}.vg > ${SCRIPT_DIR}/${input_name}.gfa
-$VG_EXECUTABLE_PATH gbwt -o ${SCRIPT_DIR}/${input_name}.gbwt -g ${SCRIPT_DIR}/${input_name}.gg -G ${SCRIPT_DIR}/${input_name}.gfa
-$VG_EXECUTABLE_PATH index -j ${SCRIPT_DIR}/${input_name}.dist ${SCRIPT_DIR}/${input_name}.vg
-$VG_EXECUTABLE_PATH minimizer -g ${SCRIPT_DIR}/${input_name}.gbwt -i ${SCRIPT_DIR}/${input_name}.min -k 20 -w 10 ${SCRIPT_DIR}/${input_name}.vg
-$VG_EXECUTABLE_PATH convert -g ${SCRIPT_DIR}/${input_name}.gfa -o > ${SCRIPT_DIR}/${input_name}.og
+mkdir -p "$OUT_DIR"
+P="$OUT_DIR/$TAXON"
+if [[ $FORCE -eq 0 ]] && ls "$P".{vg,og,gbwt,giraffe.gbz,dist,min} > /dev/null 2>&1; then
+    echo "Error: $P.* already exist (use --force to overwrite)." >&2; exit 1
+fi
+rm -f "$P".shortread.* "$P"_pre.vg
 
-chmod +w ${SCRIPT_DIR}/${input_name}.dist
+# --- subgraph + indexes ------------------------------------------------------------
+echo "Extracting subgraph ..."
+"$VG" chunk -r "${START}:${END}" -x "$DB_OG" > "${P}_pre.vg"
+"$VG" mod -X 5 "${P}_pre.vg" > "$P.vg"
+rm -f "${P}_pre.vg"
 
-echo "... done! You can find your graph files in ${SCRIPT_DIR}!"
+echo "Building indexes ..."
+# Built straight from the graph's embedded paths (not via GFA: path names containing '#' would be rewritten as
+# PanSN W-lines). The .og and .giraffe.gbz therefore share node IDs, which soibean relies on.
+"$VG" convert -a "$P.vg" > "$P.og"
+"$VG" gbwt -x "$P.og" -E -o "$P.gbwt"
+"$VG" gbwt -x "$P.og" -E --gbz-format -g "$P.giraffe.gbz"
+"$VG" index -t "$THREADS" -j "$P.dist" "$P.giraffe.gbz"
+"$VG" minimizer -t "$THREADS" -k 20 -w 10 -d "$P.dist" -o "$P.min" "$P.giraffe.gbz"
+chmod +w "$P.dist"
+
+# --- checks ------------------------------------------------------------------------
+og_r=$("$VG" stats -r "$P.og" | cut -f2); gbz_r=$("$VG" stats -r "$P.giraffe.gbz" | cut -f2)
+og_p=$("$VG" paths -L -x "$P.og" | wc -l); gbz_p=$("$VG" paths -L -x "$P.giraffe.gbz" | wc -l)
+expected_p=$(awk -v t="$TAXON" '$2==t{print $4; exit}' "$CLADE_FILE")
+echo "Checks: og nodes $og_r / gbz nodes $gbz_r; paths og $og_p / gbz $gbz_p / soibean_db.clade $expected_p"
+[[ "$og_r" == "$gbz_r" && "$og_p" == "$gbz_p" ]] || { echo "Error: .og and .giraffe.gbz disagree." >&2; exit 1; }
+[[ "$og_p" == "$expected_p" ]] || echo "Warning: path count differs from soibean_db.clade ($expected_p)." >&2
+
+echo "... done! Files: $P.{vg,og,gbwt,giraffe.gbz,dist,min}"
+echo "Delete giraffe's cache (${P}.shortread.*) before running soibean with an older vgan; the fixed vgan does it itself."
