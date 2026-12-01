@@ -93,24 +93,23 @@ The database files are hosted on Google Drive as `.tar.gz` archives. Each archiv
 | `euka_dir.tar.gz` | 1.3 GB | [euka](#euka) | [download](https://drive.google.com/file/d/1cHDZujMQaMiJxZHhSD56BqlziJWthhPk/view?usp=sharing) |
 | `hcfiles.tar.gz` | 91 MB | [HaploCart](#haplocart) | [download](https://drive.google.com/file/d/1gPue0IKdEz3UpY2KMbAHnXZXKvEcCdmQ/view?usp=sharing) |
 | `soibean_dir.tar.gz` | 459 MB | [soibean](#soibean) | [download](https://drive.google.com/file/d/1Hzjs4Bc8V71OYp8vY7waI2Q2x4vi8fSP/view?usp=sharing) |
-| `tmfiles.tar.gz` | 558 MB | [TrailMix](#trailmix) | [download](https://drive.google.com/file/d/1jPs3artDM_tpKSo0WQgDrqnV9WIk3_Nh/view?usp=sharing) |
-| `publication_tmfiles.tar.gz` | 2.9 MB | [TrailMix](#trailmix) (database of the publication) | [download](https://drive.google.com/file/d/1VN4AWAj2J-YQ-5NZXcXTxSTBJiYHaOFB/view?usp=sharing) |
+| `tmfiles.tar.gz` | 2.9 MB | [TrailMix](#trailmix) (the database of the publication, 126 paths) | [download](https://drive.google.com/file/d/1TFD4N24UZql26WLv2pOPC3ydpF_gfIVW/view?usp=sharing) |
 
-**Download and unpack.** Each section below has the commands for its archive. They all have the same form, here for the publication database:
+**Download and unpack.** Each section below has the commands for its archive. They all have the same form, here for the TrailMix database:
 
 ```
 cd $HOME/share/vgan
-curl -L -o publication_tmfiles.tar.gz "https://drive.usercontent.google.com/download?id=1VN4AWAj2J-YQ-5NZXcXTxSTBJiYHaOFB&export=download&confirm=t"
-tar -xzf publication_tmfiles.tar.gz && rm publication_tmfiles.tar.gz
-ls publication_tmfiles
+curl -L -o tmfiles.tar.gz "https://drive.usercontent.google.com/download?id=1TFD4N24UZql26WLv2pOPC3ydpF_gfIVW&export=download&confirm=t"
+tar -xzf tmfiles.tar.gz && rm tmfiles.tar.gz
+ls tmfiles
 ```
 
 You can also download in a browser from the links in the table, and `gdown [file id]` (`pip install gdown`) works as well. The `.tar.gz` can be deleted after unpacking. If `tar` says `not in gzip format`, Google returned a web page instead of the file (the file has been downloaded too often in the last 24 hours, or it is not shared): download it in a browser and copy it over, or use `gdown`.
 
-**Disk space.** Unpacked, the folders take 8.9 GB (`euka_dir`, 6.9 GB of it is the distance index), 0.3 GB (`hcfiles`), 1.5 GB (`soibean_dir`), 1.7 GB (`tmfiles`) and 13 MB (`publication_tmfiles`); the archives are smaller. Leave room for the archive as well, until you delete it. While it runs, TrailMix writes temporary files (the mapped reads as a GAM stream and RPVG's raw output) into a folder next to its results, `<output prefix>tmp_XXXXXXX/`; it is removed when the run finishes, so leave room for it on the file system of your output folder.
+**Disk space.** Unpacked, the folders take 8.9 GB (`euka_dir`, 6.9 GB of it is the distance index), 0.3 GB (`hcfiles`), 1.5 GB (`soibean_dir`) and 13 MB (`tmfiles`); the archives are smaller. Leave room for the archive as well, until you delete it. While it runs, TrailMix writes temporary files (the mapped reads as a GAM stream and RPVG's raw output) into a folder next to its results, `<output prefix>tmp_XXXXXXX/`; it is removed when the run finishes, so leave room for it on the file system of your output folder.
 
 **Permissions.** Unpack the databases into a folder that you own and can write to. Two things need write access, and a read-only copy fails without a helpful message:
-* TrailMix opens the distance index of its database (`pub.graph.dist`, `graph.dist`) for writing, although it does not change the contents. Without write permission on that file the mapper stops with a bare `Permission denied` and TrailMix reports `no reads found in GAM file`. Euka has the same requirement for `euka_db.dist`.
+* TrailMix opens the distance index of its database (`graph.dist`) for writing, although it does not change the contents. Without write permission on that file the mapper stops with a bare `Permission denied` and TrailMix reports `no reads found in GAM file`. Euka has the same requirement for `euka_db.dist`.
 * On first use, HaploCart, euka and soibean write two cache files (`*.shortread.withzip.min` and `*.shortread.zipcodes`) next to the graph in the database folder. If the folder is not writable, the run aborts. The first run takes longer (HaploCart: about 15 seconds more). **Known issue:** a later run that finds these cache files crashes (HaploCart: `Caught signal 6` or `11`, or it hangs; tested with the release binary and with a source build). It is a bug of the vg giraffe version vgan uses. Until it is fixed, delete the cache files before every run; they are rebuilt each time:
 
 ```
@@ -122,9 +121,9 @@ rm -f $HOME/share/vgan/hcfiles/*.shortread.withzip.min $HOME/share/vgan/hcfiles/
 If you unpacked the archive as another user (for example as root) or you share one copy between users:
 
 ```
-chown -R $USER $HOME/share/vgan/publication_tmfiles          # if another user owns the files
-chmod -R u+rwX,go+rX $HOME/share/vgan/publication_tmfiles    # read for everybody, write for the owner
-chmod g+w $HOME/share/vgan/publication_tmfiles/*.dist       # shared by a group: that group needs write on the index
+chown -R $USER $HOME/share/vgan/tmfiles          # if another user owns the files
+chmod -R u+rwX,go+rX $HOME/share/vgan/tmfiles    # read for everybody, write for the owner
+chmod g+w $HOME/share/vgan/tmfiles/*.dist       # shared by a group: that group needs write on the index
 ```
 
 In the folder `$HOME/share/vgan/damageProfiles/`, `none.prof` must exist (see the release build, step 3), even if you give your own damage profiles.
@@ -755,20 +754,12 @@ TrailMix deconvolves a mixture of hominin mitochondrial DNA from ancient sedimen
 
 ### TrailMix download instructions
 
-TrailMix needs the SAFARI mapper (`$HOME/dep/safari_vg/bin/vg`, release build step 4; `build_deps.sh` installs it for a source build) and `none.prof` (release build step 3), in addition to a database. The default database is `tmfiles`; vgan looks for it in `$HOME/share/vgan/tmfiles/` (or the folder given with `--tm-files`).
+TrailMix needs the SAFARI mapper (`$HOME/dep/safari_vg/bin/vg`, release build step 4; `build_deps.sh` installs it for a source build) and `none.prof` (release build step 3), in addition to a database. The database is `tmfiles` (3 MB, the database of the publication: 64 mitogenomes as tips, 126 paths, one circular graph). vgan looks for it in `$HOME/share/vgan/tmfiles/`, or in the folder given with `--tm-files`; its files start with `graph` (`--dbprefix graph`, the default).
 
 ```
 cd $HOME/share/vgan
-curl -L -o tmfiles.tar.gz "https://drive.usercontent.google.com/download?id=1jPs3artDM_tpKSo0WQgDrqnV9WIk3_Nh&export=download&confirm=t"
+curl -L -o tmfiles.tar.gz "https://drive.usercontent.google.com/download?id=1TFD4N24UZql26WLv2pOPC3ydpF_gfIVW&export=download&confirm=t"
 tar -xzf tmfiles.tar.gz && rm tmfiles.tar.gz
-```
-
-The database of the publication is a separate archive. Its files start with `pub.graph`, so it needs `--dbprefix pub.graph` in addition to `--tm-files`:
-
-```
-cd $HOME/share/vgan
-curl -L -o publication_tmfiles.tar.gz "https://drive.usercontent.google.com/download?id=1VN4AWAj2J-YQ-5NZXcXTxSTBJiYHaOFB&export=download&confirm=t"
-tar -xzf publication_tmfiles.tar.gz && rm publication_tmfiles.tar.gz
 ```
 
 To download the plotting script (it needs Python with numpy, pandas, biopython, matplotlib and scipy):
@@ -779,7 +770,7 @@ wget -O $HOME/share/vgan/plottingScripts/plot_trailmix_trees.py https://raw.gith
 
 ### TrailMix quick start
 
-This runs TrailMix on a small test mixture and plots the result. It needs the vgan binary, the SAFARI mapper (release build step 4, or `build_deps.sh`), `none.prof` (release build step 3), the publication database (above, 3 MB) and the plotting script with its Python packages. The test mixture is 782 single-end reads (mean length 65 bp) with deamination profiles for the 5' and 3' ends. With 4 threads it runs for about 7 minutes.
+This runs TrailMix on a small test mixture and plots the result. It needs the vgan binary, the SAFARI mapper (release build step 4, or `build_deps.sh`), `none.prof` (release build step 3), the TrailMix database (above, 3 MB) and the plotting script with its Python packages. The test mixture is 782 single-end reads (mean length 65 bp) with deamination profiles for the 5' and 3' ends. With 4 threads it runs for about 6 minutes.
 
 ```
 pip install numpy pandas biopython matplotlib scipy     # for the plot; any Python 3 will do
@@ -791,22 +782,22 @@ curl -L -o chagyrskaya8_mix_50_c4_3p.prof   "https://drive.usercontent.google.co
 
 vgan trailmix -t 4 -fq1 chagyrskaya8_mix_50_c4.fq.gz -k 2 --chains 4 --iter 20000 \
   --deam5p chagyrskaya8_mix_50_c4_5p.prof --deam3p chagyrskaya8_mix_50_c4_3p.prof \
-  --tm-files $HOME/share/vgan/publication_tmfiles/ --dbprefix pub.graph -o out/qs_
+  -o out/qs_
 
 python3 $HOME/share/vgan/plottingScripts/plot_trailmix_trees.py out/qs_ --png --best-only
 ```
 
-What the options mean: `-k 2` looks for two sources (contributors) in the mixture; `--chains 4 --iter 20000` runs four independent MCMC chains of 20,000 iterations, so that they can be compared; `--deam5p/--deam3p` give the deamination (damage) profiles of the 5' and 3' ends of the reads, without them TrailMix assumes no damage; `--tm-files` and `--dbprefix` select the publication database (without them, the default `tmfiles` database is used); `-o out/qs_` is a file name prefix (the folder `out/` is created if it does not exist). For a real sample use more iterations and chains, for example `--chains 5 --iter 100000`. The log ends with `[TrailMix] Wrote run summary`, and `out/` then holds the files described in [TrailMix output files](#trailmix-output-files). The plot script needs about 20 seconds and writes a PDF and (with `--png`) a PNG for every figure, using only the best-mixing chain with `--best-only`.
+What the options mean: `-k 2` looks for two sources (contributors) in the mixture; `--chains 4 --iter 20000` runs four independent MCMC chains of 20,000 iterations, so that they can be compared; `--deam5p/--deam3p` give the deamination (damage) profiles of the 5' and 3' ends of the reads, without them TrailMix assumes no damage; `-o out/qs_` is a file name prefix (the folder `out/` is created if it does not exist). For a real sample use more iterations and chains, for example `--chains 5 --iter 100000`. The log ends with `[TrailMix] Wrote run summary`, and `out/` then holds the files described in [TrailMix output files](#trailmix-output-files). The plot script needs about 20 seconds and writes a PDF and (with `--png`) a PNG for every figure, using only the best-mixing chain with `--best-only`.
 
 **Interpretation.** The numbers below are from one run; yours differ in the second digit, because the chains use random numbers.
 
-The mixture proportions are in `out/qs_BaseProportionEstimates.txt` (one block per chain). They are 0.51 for `Node20` and 0.49 for `Neanderthal_Lescottes` (90% intervals 0.45 to 0.56 and 0.44 to 0.55). The file name says `mix_50`, and the estimates are close to that 50:50. The two sources are interchangeable in the sampler, so the order of the rows differs between chains.
+The mixture proportions are in `out/qs_BaseProportionEstimates.txt` (one block per chain). They are 0.51 for `Node20` and 0.49 for `Neanderthal_Lescottes` (90% intervals 0.46 to 0.55 and 0.45 to 0.54 in the first chain). The file name says `mix_50`, and the estimates are close to that 50:50. The two sources are interchangeable in the sampler, so the order of the rows differs between chains.
 
 The placements are in `out/qs_BranchEstimate.txt`. Each source is placed on one branch of the database tree, named by the tip or the internal node at its end, together with a position along that branch (`Mean Pi`: 0 at the parent node, 1 at the node named in `Source`).
-* `Neanderthal_Lescottes` is the one Neanderthal contributor. All iterations put it on the branch to the tip `Neanderthal_Lescottes` (posterior probability 1.00), at about 0.27 of the way from the parent (interval 0.16 to 0.44). The database has no tip for Chagyrskaya 8 (the Neanderthal tips are Hohlenstein, Lescottes, Siberia and Stajnia), so the source is placed on the branch of the closest tip. The position along that branch tells how far the source has diverged from the ancestor of that tip.
-* `Node20` is a modern human source, placed on the internal branches next to the tips U2a1a, U4b1b1, U7a4 and U6a6a (panel a below). Its placement is much less certain. Its posterior is spread over the internal branches `Node20` (0.37), `Node22` (0.26), `Node21` (0.22) and four more branches (0.15 together), and its position along the branch is almost unconstrained (interval 0.02 to 0.97). The data do not pin down one branch or one position. The posterior says which branches are plausible; it is not a single best haplogroup.
+* `Neanderthal_Lescottes` is the one Neanderthal contributor. All iterations put it on the branch to the tip `Neanderthal_Lescottes` (posterior probability 1.00), at about 0.27 of the way from the parent (interval 0.17 to 0.41 in the first chain). The database has no tip for Chagyrskaya 8 (the Neanderthal tips are Hohlenstein, Lescottes, Siberia and Stajnia), so the source is placed on the branch of the closest tip. The position along that branch tells how far the source has diverged from the ancestor of that tip.
+* `Node20` is a modern human source, placed on the internal branches next to the tips U2a1a, U4b1b1, U7a4 and U6a6a (panel a below). Its placement is much less certain. Its posterior is spread over the internal branches `Node20` (0.46), `Node22` (0.29), `Node21` (0.14) and four more branches (0.12 together), and its position along the branch is almost unconstrained (interval 0.02 to 0.97). The data do not pin down one branch or one position. The posterior says which branches are plausible; it is not a single best haplogroup.
 
-`out/qs_Diagnostics.txt` has R-hat, which compares the chains: in the run described here, both sources are at 1.001 (proportions) and 1.004 or lower (placements). Values below about 1.01 mean that the chains agree. The chains are random, and 20,000 iterations are few: a second run of the same command had R-hat 1.02 for the proportions and 1.056 for the position of the Neanderthal source, and TrailMix printed `Warning: R-hat for position of branch Neanderthal_Lescottes is above 1.05`. The proportions and the branches were the same in that run (0.49 and 0.51; `Neanderthal_Lescottes` with probability 1.00) and only the position along the branch had not converged in one chain. Treat such a warning as a reason to run more iterations (`--iter 50000` or more). The effective sample sizes in the same files (hundreds for the placements here) are small, so for a real sample, increase `--iter`.
+`out/qs_Diagnostics.txt` has R-hat, which compares the chains: in the run described here, both sources are at 1.0002 (proportions) and 1.002 or lower (placements). Values below about 1.01 mean that the chains agree. The chains are random, and 20,000 iterations are few: an earlier run of the same command had R-hat 1.02 for the proportions and 1.056 for the position of the Neanderthal source, and TrailMix printed `Warning: R-hat for position of branch Neanderthal_Lescottes is above 1.05`. The proportions and the branches were the same in that run (0.49 and 0.51; `Neanderthal_Lescottes` with probability 1.00) and only the position along the branch had not converged in one chain. Treat such a warning as a reason to run more iterations (`--iter 50000` or more). The effective sample sizes in the same files (hundreds for the placements here) are small, so for a real sample, increase `--iter`.
 
 The first figure, `out/qs__chainBest_figure.png`, summarizes the best chain (in the file name `qs_` is followed by `_chainBest`):
 
@@ -832,10 +823,10 @@ For merged or single-end FASTQ (gzipped okay), with two sources:
 vgan trailmix -fq1 [FASTQ file] -k 2 -o [output prefix]
 ```
 
-With the database of the publication, and several chains:
+With several chains:
 
 ```
-vgan trailmix -fq1 [FASTQ file] -k 2 --chains 5 --iter 100000 --tm-files $HOME/share/vgan/publication_tmfiles/ --dbprefix pub.graph -o [output prefix]
+vgan trailmix -fq1 [FASTQ file] -k 2 --chains 5 --iter 100000 -o [output prefix]
 ```
 
 For paired-end FASTQ, add `-fq2 [FASTQ file]`.
