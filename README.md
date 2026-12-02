@@ -4,6 +4,10 @@
 [![install with bioconda](https://img.shields.io/conda/vn/bioconda/vgan.svg?label=bioconda&color=brightgreen)](https://bioconda.github.io/recipes/vgan/README.html)
 [![Bioconda downloads](https://img.shields.io/conda/dn/bioconda/vgan.svg?label=bioconda%20downloads)](https://anaconda.org/bioconda/vgan)
 [![License](https://img.shields.io/github/license/grenaud/vgan)](LICENSE)
+[![HaploCart](https://img.shields.io/badge/HaploCart-10.1371%2Fjournal.pcbi.1011148-blue.svg)](https://doi.org/10.1371/journal.pcbi.1011148)
+[![euka](https://img.shields.io/badge/euka-10.1111%2F2041--210X.14214-blue.svg)](https://doi.org/10.1111/2041-210X.14214)
+[![soibean](https://img.shields.io/badge/soibean-10.1093%2Fmolbev%2Fmsae203-blue.svg)](https://doi.org/10.1093/molbev/msae203)
+[![TrailMix preprint](https://img.shields.io/badge/TrailMix-10.64898%2F2026.11.21.768339-blue.svg)](https://doi.org/10.64898/2026.11.21.768339)
 [![How to cite](https://img.shields.io/badge/how%20to-cite-blue.svg)](#how-to-cite)
 
 vgan is a suite of tools for pangenomics. We currently support four main subcommands: [HaploCart](#haplocart) (for modern human mtDNA haplogroup classification), [euka](#euka) (for bilaterian taxa detection and abundance estimation of ancient environmental DNA), [soibean](#soibean) (for species identification and multiple source estimation of filtered bilateria data from ancient environmental DNA) and [TrailMix](#trailmix) (for the deconvolution and phylogenetic placement of hominin sedaDNA mixtures). The underlying data structure is the VG graph (see https://github.com/vgteam/vg).
@@ -83,6 +87,10 @@ conda install -c bioconda vgan
 ```
 
 When using vgan via conda, you also must download the database files, see [Database files](#database-files). vgan looks for them relative to its executable, so with conda the folders are `$CONDA_PREFIX/share/vgan/` (and `$CONDA_PREFIX/dep/safari_vg/bin/vg` for TrailMix), not `$HOME/share/vgan/`; or point to the folders with `--euka_dir`, `--hc-files`, `--soibean_dir` and `--tm-files`. The Bioconda package can be older than the latest release (check `vgan version`); for TrailMix use the release binary or build from source. You can find detailed instructions for each subcommand in its section below.
+
+### Ubuntu PPA
+
+There is no Ubuntu PPA for vgan. Its build needs the vg library stack, which is cloned and compiled from source with network access, and Launchpad's build servers have no network access. Use the release build or Bioconda above.
 
 ### Database files
 
