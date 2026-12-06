@@ -6,6 +6,7 @@
 #include "config/allocator_config.hpp"
 #include "io/register_libvg_io.hpp"
 #include "miscfunc.h"
+#include "euka_detect.h"
 #include "readOG_Euka.h"
 #include "MCMC.h"
 #include "damage.h"
@@ -112,6 +113,16 @@ const string Euka::usage() const{
                   "\t\t"+""  +"" +"--entropy [double]"    +"\t\t"      +"Minimum entropy score for a bin to be considered (default: 1.17)"+"\n"+
                   "\t\t"+""  +"" +"--minBins [INT]"    +"\t\t"      +"Minimum number of bins with an entropy higher than the thresold (default: 6)"+"\n"+
                   "\t\t"+""  +"" +"--maxBins [INT]"    +"\t\t"      +"Maximum number of bins without coverage (default: 0)"+"\n"+
+                  "\t\t"+""  +"" +"--detect [STR]"    +"\t\t"      +"Detection rule: classic (vgan <= 4.0.1) or adaptive (default: classic)"+"\n"+
+                  "\t\t\t\t\t"+"adaptive: a bin is empty only if no read touched it, and a group needs"+"\n"+
+                  "\t\t\t\t\t"+"  reads >= minFrag and >= minRelAbund x all assigned reads (N),"+"\n"+
+                  "\t\t\t\t\t"+"  empty bins <= max(emptyK*bins*exp(-emptyC*reads/bins)+emptySlack, depthA-depthB*log10(N/depthN0)),"+"\n"+
+                  "\t\t\t\t\t"+"  and not (>= blockShare of its coverage in one contiguous run of bins with >= blockMin bins untouched)."+"\n"+
+                  "\t\t\t\t\t"+"  It sets minFrag 5, minBins 0, entropy 0 unless given. maxBins is ignored."+"\n"+
+                  "\t\t"+""  +"" +"--minRelAbund [double]"+"\t"  +"adaptive: minimum fraction of all assigned reads (default: 0.005)"+"\n"+
+                  "\t\t"+""  +"" +"--emptyK/--emptyC/--emptySlack [double]"+" adaptive: expected-empty-bin term (default: 0.5 / 0.5 / 1)"+"\n"+
+                  "\t\t"+""  +"" +"--depthA/--depthB/--depthN0 [double]"+" adaptive: depth term (default: 8 / 6 / 577.5; depthB 0 disables)"+"\n"+
+                  "\t\t"+""  +"" +"--blockShare [double] --blockMin [INT]"+" adaptive: one-block test (default: 0.75 / 5; blockMin 0 disables)"+"\n"+
                   "\n"+
                   "Damage options:"+"\n"+
 		          "\t\t"+""  +"" +"--deam5p"   +"\t\t"      +"[.prof]"  +"\t"+"5p deamination frequency for eukaryotic species (default: no damage)"+"\n"+
@@ -188,6 +199,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
     string outGroup = "";
     string altMin = dbprefixS;
     bool safari = false;
+    bool given_entropy = false, given_minBins = false, given_minFrag = false;
 
 
     for(int i=1;i<(argc);i++){
@@ -262,13 +274,13 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
             continue;
         }
         if(string(argv[i]) == "--entropy"){
-            ENTROPY_SCORE_THRESHOLD=stod(argv[i+1]);
+            ENTROPY_SCORE_THRESHOLD=stod(argv[i+1]); given_entropy = true;
             assert(ENTROPY_SCORE_THRESHOLD >= 0);
             if (ENTROPY_SCORE_THRESHOLD > 5.0){throw runtime_error("[euka] Error, entropy thresold is too stringent");}
             continue;
         }
         if(string(argv[i]) == "--minBins"){
-            MINNUMOFBINS=stoi(argv[i+1]);
+            MINNUMOFBINS=stoi(argv[i+1]); given_minBins = true;
             assert(MINNUMOFBINS >= 0);
             if (MINNUMOFBINS > 20){throw runtime_error("[euka] Error, minimum number of bins exceeds the total number of bins");}
             continue;
@@ -285,7 +297,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
             continue;
         }
         if(string(argv[i]) == "--minFrag"){
-            MINNUMOFREADS=stoi(argv[i+1]);
+            MINNUMOFREADS=stoi(argv[i+1]); given_minFrag = true;
             assert(MINNUMOFREADS >= 0);
             continue;
         }
@@ -297,6 +309,22 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
             outGroup = argv[i+1];
             continue;
         }
+        if(string(argv[i]) == "--detect"){
+            string m = argv[i+1];
+            if (m == "adaptive") EUKA_DETECT.adaptive = true;
+            else if (m == "classic") EUKA_DETECT.adaptive = false;
+            else throw runtime_error("[euka] Error, --detect must be classic or adaptive");
+            continue;
+        }
+        if(string(argv[i]) == "--minRelAbund"){ EUKA_DETECT.minRelAbund = stod(argv[i+1]); assert(EUKA_DETECT.minRelAbund >= 0); continue; }
+        if(string(argv[i]) == "--emptyK"){ EUKA_DETECT.emptyK = stod(argv[i+1]); continue; }
+        if(string(argv[i]) == "--emptyC"){ EUKA_DETECT.emptyC = stod(argv[i+1]); continue; }
+        if(string(argv[i]) == "--emptySlack"){ EUKA_DETECT.emptySlack = stod(argv[i+1]); continue; }
+        if(string(argv[i]) == "--depthA"){ EUKA_DETECT.depthA = stod(argv[i+1]); continue; }
+        if(string(argv[i]) == "--depthB"){ EUKA_DETECT.depthB = stod(argv[i+1]); continue; }
+        if(string(argv[i]) == "--depthN0"){ EUKA_DETECT.depthN0 = stod(argv[i+1]); assert(EUKA_DETECT.depthN0 > 0); continue; }
+        if(string(argv[i]) == "--blockShare"){ EUKA_DETECT.blockShare = stod(argv[i+1]); continue; }
+        if(string(argv[i]) == "--blockMin"){ EUKA_DETECT.blockMin = stoi(argv[i+1]); continue; }
         if(string(argv[i]) == "-S"  ){
             safari=true;
             continue;
@@ -367,6 +395,21 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
     string ogfilename     = dbprefix+".og";
     string vgfilename     = dbprefix+".vg";
     string cladefilename  = dbprefix+".clade";
+    if (EUKA_DETECT.adaptive) {
+        if (!given_minFrag) MINNUMOFREADS = 5;
+        if (!given_minBins) MINNUMOFBINS = 0;
+        if (!given_entropy) ENTROPY_SCORE_THRESHOLD = 0.0;
+    }
+    EUKA_DETECT.minFrag = MINNUMOFREADS; EUKA_DETECT.minBins = MINNUMOFBINS;
+    EUKA_DETECT.entropy = ENTROPY_SCORE_THRESHOLD; EUKA_DETECT.maxBins = MAXIMUMOFBINS;
+    cerr << "[euka] detection rule: " << (EUKA_DETECT.adaptive ? "adaptive" : "classic") << " (minFrag " << MINNUMOFREADS
+         << ", minBins " << MINNUMOFBINS << ", entropy " << ENTROPY_SCORE_THRESHOLD;
+    if (EUKA_DETECT.adaptive)
+        cerr << ", minRelAbund " << EUKA_DETECT.minRelAbund << ", emptyK " << EUKA_DETECT.emptyK << ", emptyC " << EUKA_DETECT.emptyC
+             << ", emptySlack " << EUKA_DETECT.emptySlack << ", depthA " << EUKA_DETECT.depthA << ", depthB " << EUKA_DETECT.depthB
+             << ", depthN0 " << EUKA_DETECT.depthN0 << ", blockShare " << EUKA_DETECT.blockShare << ", blockMin " << EUKA_DETECT.blockMin << ")" << endl;
+    else
+        cerr << ", maxBins " << MAXIMUMOFBINS << ")" << endl;
     string binsfilename   = dbprefix+".bins";
     //string pathsupportfile = dbprefix+"_graph_path_supports";
     string gbtwfilename = dbprefix+".gbwt";
@@ -630,7 +673,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
                 }
             }
             // a group is disregarded if they have an empty bin, their minimum number of bins above the entropy threshold is too low or their total amount of reads is to low.
-            if (std::count(check_for_zero.begin(), check_for_zero.end(), 0) > MAXIMUMOFBINS || check_for_zero.size() < MINNUMOFBINS  || clade_vec->at(i*6+1)->count < MINNUMOFREADS)
+            if (!euka_group_detected(chunks[i], clade_vec->at(i*6+1)->count, euka_sum_counts(clade_vec, chunks.size())))
             {
 
                 // in case a group is defined to be analysed no matter what this chunk of code will produce the coverage file
@@ -927,7 +970,7 @@ const int Euka::run(int argc, char *argv[], const string cwdProg){
                 }
             }
             // disregarded groups except its defined as outgroup
-            if (std::count(check_for_zero.begin(), check_for_zero.end(), 0) > MAXIMUMOFBINS || check_for_zero.size() < MINNUMOFBINS || clade_vec->at(i*6+1)->count < MINNUMOFREADS)
+            if (!euka_group_detected(chunks[i], clade_vec->at(i*6+1)->count, euka_sum_counts(clade_vec, chunks.size())))
             {
 
                 

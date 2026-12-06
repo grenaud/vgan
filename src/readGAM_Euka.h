@@ -24,6 +24,7 @@
 #include "libgab.h"
 #include "miscfunc.h"
 #include "baseshift.h" // Mikkel code
+#include "euka_detect.h"
 //#define VERBOSE_S
 //#define DEBUGREADGAM
 //#define DEBUGMUTDEAMERROR
@@ -610,7 +611,7 @@ static pair <vector<AlignmentInfo *>*, vector<int>> readGAM3(const bdsg::HashGra
     int num_zero_bins = std::count(check_for_zero.begin(), check_for_zero.end(), 0.0);
 
     // Modify the condition to allow a certain number of zero bins
-    if (num_zero_bins > max_allowed_zero_bins || check_for_zero.size() < MINNUMOFBINS || clade_vec->at(i*6+1)->count < MINNUMOFREADS) {
+    if (!euka_group_detected(chunks[i], clade_vec->at(i*6+1)->count, euka_sum_counts(clade_vec, chunks.size()))) {
 
 #ifdef VERBOSE_S
             cerr << "The clade " << clade_vec->at(i*6+1)->name << " could not be detected." << endl;
