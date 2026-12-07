@@ -1,3 +1,4 @@
+#include "dbcheck.h"
 #include "handlegraph/path_handle_graph.hpp"
 #include "bdsg/hash_graph.hpp"
 #include "algorithms/distance_to_head.hpp"
@@ -12,6 +13,7 @@ using namespace vg::algorithms;
 using namespace google::protobuf;
 
 const tuple<vector<NodeInfo *>, const int, const bdsg::HashGraph> Haplocart::readPathHandleGraph (const string & ogfilename, const int n_threads, const string &hcfiledir) {
+    require_database_files({ogfilename}, "HaploCart", "Use --hc-files for the HaploCart database folder (default: ../share/vgan/hcfiles/, relative to the vgan binary).");
     bdsg::HashGraph graph;
     graph.deserialize(ogfilename);
     const int minid = graph.min_node_id();

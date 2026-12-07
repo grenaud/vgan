@@ -1,3 +1,4 @@
+#include "dbcheck.h"
 #include "TrailMix.h"
 #include "Trailmix_struct.h"
 #include "HaploCart.h"
@@ -695,6 +696,12 @@ const int Trailmix::run(int argc, char *argv[], const string & cwdProg){
     dta->graph_dir = graph_dir;
     dta->cwdProg = cwdProg;
 
+    {
+        const std::string base = dta->graph_dir + graph_prefix;
+        require_database_files({base + ".og", base + ".xg", base + ".gbwt", base + ".gg", base + ".giraffe.gbz", base + ".dist", base + ".min"},
+                               "TrailMix",
+                               "Use --tm-files for the database folder (default: ../share/vgan/tmfiles/, relative to the vgan binary) and --dbprefix for the file prefix (default: graph).");
+    }
     std::cerr << "Loading GBWT index..." << std::endl << std::flush;
     std::string gbwt_index_file = getFullPath(dta->graph_dir + graph_prefix + ".gbwt");
     std::string gbwtgraph_index_file = getFullPath(dta->graph_dir + graph_prefix + ".gg");

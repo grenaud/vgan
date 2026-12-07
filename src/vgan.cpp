@@ -71,7 +71,7 @@ static int run_tempeh_subprocess(int argc, char** argv, const string& cwdProg) {
     return 1;
 }
 
-int main(int argc, char *argv[]) {
+static int vgan_main(int argc, char *argv[]) {
 
     /// JUST FOR TESTING WILL BE PLACED ELSEWHERE //////
     /////// Testing MCMC ////////
@@ -259,6 +259,18 @@ else if(string(argv[1]) == "haplocart"){
 
 
    return 0;
+}
+
+// An uncaught exception ends in std::terminate, which vg's crash handler turns into a
+// "Caught signal 6" report with a stack trace (and in the static binary it can hang
+// afterwards). Print the message of the error instead and exit with status 1.
+int main(int argc, char *argv[]) {
+    try {
+        return vgan_main(argc, argv);
+    } catch (const std::exception &e) {
+        cerr << "\nvgan: error: " << e.what() << endl;
+        return 1;
+    }
 }
 
 #endif
