@@ -1,6 +1,6 @@
 # vgan ajvar — contamination and endogenous genome of ancient hominin mtDNA
 
-`ajvar` estimates how much of an ancient-DNA mitochondrial dataset is **modern contamination**, works out **which of the two
+`ajvar` (pronounced EYE-vahr) estimates how much of an ancient-DNA mitochondrial dataset is **modern contamination**, works out **which of the two
 sources is the endogenous individual**, places both on the hominin mtDNA tree, and infers the **endogenous genome with a per-base
 and per-indel uncertainty**. It does what Schmutzi (Renaud et al. 2015) does, but as one command with no manual iteration and on
 the mtDNA pangenome of `vgan trailmix`: nothing is thresholded on hard calls and fed back, so it cannot run away to the 0 % / 99 %
