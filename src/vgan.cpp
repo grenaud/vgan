@@ -11,6 +11,8 @@
 #include "assembly.h"
 #include "HaploCart.h"
 #include "TrailMix.h"
+#include "Ajvar.h"
+#include "ConsCons.h"
 #include "Dup_Remover.h"
 #include "crash.hpp"
 #include "preflight.hpp"
@@ -71,7 +73,7 @@ static int run_tempeh_subprocess(int argc, char** argv, const string& cwdProg) {
     return 1;
 }
 
-int main(int argc, char *argv[]) {
+static int vgan_main(int argc, char *argv[]) {
 
     /// JUST FOR TESTING WILL BE PLACED ELSEWHERE //////
     /////// Testing MCMC ////////
@@ -96,6 +98,10 @@ int main(int argc, char *argv[]) {
         string(argv[0]) +" <command> options\n"+
         "\n"+
         "   Commands:\n"+
+        "      ajvar        Contamination estimate and endogenous genome inference for\n"+
+        "                   ancient hominin mtDNA "+"\n"+
+        "      conscons     Consensus of consensuses: merge ajvar's endogenous-genome\n"+
+        "                   replicates into per-base / per-indel posteriors "+"\n"+
         "      euka         Identify eukaryotic taxa "+"\n"+
         "      duprm        Remove PCR duplicates from a GAM file "+"\n"+
         "      gam2prof     Reads a GAM file and produces a deamination profile for the\n"+
@@ -244,6 +250,42 @@ else if(string(argv[1]) == "haplocart"){
 
     }
 
+    else if(string(argv[1]) == "ajvar"){
+
+        Ajvar  ajvar_;
+        const string cwdProg = getCWD(argv[0]);
+
+        if( argc==2 ||
+            (argc == 3 && (string(argv[2]) == "-h" || string(argv[2]) == "--help") )
+            ){
+            cerr<<ajvar_.usage()<<"\n";
+            return 1;
+        }
+
+        argv++;
+        argc--;
+        return ajvar_.run(argc, argv, cwdProg);
+
+    }
+
+    else if(string(argv[1]) == "conscons"){
+
+        ConsCons  conscons_;
+        const string cwdProg = getCWD(argv[0]);
+
+        if( argc==2 ||
+            (argc == 3 && (string(argv[2]) == "-h" || string(argv[2]) == "--help") )
+            ){
+            cerr<<conscons_.usage()<<"\n";
+            return 1;
+        }
+
+        argv++;
+        argc--;
+        return conscons_.run(argc, argv, cwdProg);
+
+    }
+
     else if(string(argv[1]) == "tempeh"){
 
         const string cwdProg = getCWD(argv[0]);
@@ -259,6 +301,18 @@ else if(string(argv[1]) == "haplocart"){
 
 
    return 0;
+}
+
+// An uncaught exception ends in std::terminate, which vg's crash handler turns into a
+// "Caught signal 6" report with a stack trace (and in the static binary it can hang
+// afterwards). Print the message of the error instead and exit with status 1.
+int main(int argc, char *argv[]) {
+    try {
+        return vgan_main(argc, argv);
+    } catch (const std::exception &e) {
+        cerr << "\nvgan: error: " << e.what() << endl;
+        return 1;
+    }
 }
 
 #endif

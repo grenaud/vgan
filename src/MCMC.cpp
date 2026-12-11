@@ -1,3 +1,4 @@
+#include <cstring>
 #pragma once
 #include "MCMC.h"
 #include "Euka.h"
@@ -56,6 +57,7 @@ pair<unordered_map<string, vector<vector<double>>>, double> MCMC::processMCMCite
         vector<double> initialPatristicDistances;
         vector<long double> euc_distances;
         initialPatristicDistances = vector<double>(numofleafs, 1.0);
+        unordered_map<string, size_t> branchVisits;   // [FIX 6] visits per branch for this source slot
         
         size_t totalIterations = MCMCiterations.size();
         size_t startIdx = totalIterations > 500 ? totalIterations - 500 : 0;
@@ -68,6 +70,7 @@ pair<unordered_map<string, vector<vector<double>>>, double> MCMC::processMCMCite
                 chainloglike = iteration.logLike;
             }
             branchName = iteration.positions_tree[source].pos->longname;
+            ++branchVisits[branchName];   // [FIX 6] count how often this source slot sits on each branch (see below the loop)
             if (branchStatisticsMap.find(branchName) == branchStatisticsMap.end()) {
                 // If not, initialize it with an empty vector of vectors
                 branchStatisticsMap[branchName] = vector<vector<double>>();
@@ -89,7 +92,25 @@ pair<unordered_map<string, vector<vector<double>>>, double> MCMC::processMCMCite
 
         }
 
-        
+
+        // [FIX 6] Which branch is this row about? (ported from the TrailMix fix in MCMC_functions.h)
+        // The "Source" column of ProportionEstimates<k>.txt / BranchEstimate<k>.txt, the key of branchStatisticsMap and the branch
+        // named in the effective-sample-size warnings below was whatever branch this source slot was on in the LAST iteration of
+        // the chain, while the statistics themselves are pooled over every branch the slot visited. That label is arbitrary: a
+        // source that spent 94% of the run on one branch could be reported under the unrelated branch it happened to be on at
+        // the end. The row is now labelled with the MOST VISITED branch, i.e. the source's best-supported placement
+        // (ties: the lexicographically smaller name, so the output is deterministic).
+        // OLD: (branchName was left as the branch of the last iteration processed)
+        if (!branchVisits.empty()) {
+            size_t bestCount = 0;
+            for (const auto &kv : branchVisits) {
+                if (kv.second > bestCount || (kv.second == bestCount && kv.first < branchName)) {
+                    bestCount = kv.second;
+                    branchName = kv.first;
+                }
+            }
+        }
+
         //unsorted vec
         long double meanTheta = mean(proportionVec);
         long double meanPos = mean(positionVec);
@@ -489,7 +510,8 @@ std::vector<double> MCMC::sample_normal(std::vector<double>& x, double alpha) {
     constexpr double epsilon = 1e-9;
     std::vector<double> result;
     std::vector<std::normal_distribution<double>> dists;
-    static std::mt19937 generator(std::random_device{}());
+    static std::mt19937 generator_rd(std::random_device{}());
+    std::mt19937 &generator = mcmc_entropy_source() ? mcmc_sample_normal_seeded_gen() : generator_rd;
 
     if (x.empty()) {
         throw std::invalid_argument("vector can't be empty");
@@ -1372,9 +1394,43 @@ vector<long double > MCMC::run(int iter, int burnin, double tol, const vector<lo
 // above this point was touched.
 // =============================================================================
 
+// getRandomBool used to construct a std::mt19937 from a fresh seed for every call (624-word seeding + a full 624-word twist for
+// one output) and is called for every source at every step of the loop that moves proposals back into the MCMC search space
+// (10^8 - 6 x 10^8 steps per chain on small search spaces: 80-95 % of the chain's time). The first output of std::mt19937(s)
+// depends on state words 0, 1 and 397 only, so it is computed from those (same seeding recurrence, same twist, same tempering as
+// the standard specifies); MtFirstDraw hands exactly the outputs std::mt19937(s) would to the same uniform_int_distribution, falling
+// back to a real std::mt19937 if the distribution ever asks for a second output. Same seed -> same bool, bit for bit.
+static inline uint32_t mt19937_first_output(uint32_t s) {
+    uint32_t x = s, x1 = 0;
+    for (uint32_t i = 1; i <= 397; ++i) {
+        x = 1812433253u * (x ^ (x >> 30)) + i;
+        if (i == 1) x1 = x;
+    }
+    const uint32_t y = (s & 0x80000000u) | (x1 & 0x7fffffffu);
+    uint32_t z = x ^ (y >> 1) ^ ((y & 1u) ? 0x9908b0dfu : 0u);
+    z ^= z >> 11;
+    z ^= (z << 7) & 0x9d2c5680u;
+    z ^= (z << 15) & 0xefc60000u;
+    z ^= z >> 18;
+    return z;
+}
+struct MtFirstDraw {
+    using result_type = std::mt19937::result_type;
+    static constexpr result_type min() { return std::mt19937::min(); }
+    static constexpr result_type max() { return std::mt19937::max(); }
+    explicit MtFirstDraw(uint32_t s) : seed(s) {}
+    result_type operator()() {
+        if (n++ == 0) return mt19937_first_output(seed);
+        if (!rest) { rest.reset(new std::mt19937(seed)); rest->discard(1); }
+        return (*rest)();
+    }
+    uint32_t seed;
+    unsigned n = 0;
+    std::unique_ptr<std::mt19937> rest;
+};
+
 bool getRandomBool() {
-    std::random_device rd; // Obtain a random number from hardware
-    std::mt19937 gen(rd()); // Seed the generator
+    MtFirstDraw gen(mcmc_entropy_draw()); // = std::mt19937 gen(seed) (chain stream; hardware entropy only outside a chain)
     std::uniform_int_distribution<> distr(0, 1); // Define the range
     return distr(gen) != 0;
 }
@@ -1463,20 +1519,69 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams &pa
     if (n_sources > 10){throw runtime_error("We cannot handle this many sources");}
 
     unsigned int total_proposals = 0;
+    unsigned long long prune_steps = 0;   // diagnostics: steps of the loop that moves proposals back into the search space
     unsigned int n_accept = 0;
     double acceptance_rate = 0.5;
     MCMCiteration state_t_1;
     double likelihood_t_1;
     std::random_device rd;
-    std::mt19937 gen(rd());
+    {   // deterministic chain (ajvar --seed, or AJVAR_DEBUG_CHAIN_SEED in an AJVAR_DEBUG_HOOKS build; see mcmc_entropy_source in MCMC.h); default: hardware entropy
+#ifdef AJVAR_DEBUG_HOOKS
+        const char *dbg_seed = std::getenv("AJVAR_DEBUG_CHAIN_SEED");
+#else
+        const char *dbg_seed = nullptr;
+#endif
+        // Without a seed the chain used to take hardware entropy for every random draw (a std::random_device constructed per draw,
+        // ~2.5 us each, twice per step of the prune loop). It now draws one 64-bit seed from hardware entropy and runs exactly the
+        // seeded code path with it (statistically the same sampler; the seed is logged for diagnosis; --seed does not replay it, since it also seeds the damage/scan RNG and is shared by all chains).
+        const bool fixed_seed = dbg_seed || mcmc_chain_seed_override() != 0;
+        unsigned long long sd;
+        if (fixed_seed) {
+            sd = dbg_seed ? std::strtoull(dbg_seed, nullptr, 10) : mcmc_chain_seed_override();
+        } else {
+            do { sd = ((unsigned long long) rd() << 32) | (unsigned long long) rd(); } while (sd == 0);
+        }
+        static std::mt19937_64 chain_src;
+        chain_src.seed(sd * 1000003ULL + (unsigned long long) chain);
+        mcmc_entropy_source() = &chain_src;
+        mcmc_sample_normal_seeded_gen().seed(mcmc_entropy(rd));
+        if (!fixed_seed) cerr << "[chain " << (chain + 1) << "] no seed given: chain stream seed " << sd << " (chain index " << chain << ")" << endl;
+    }
+    std::mt19937 gen(mcmc_entropy(rd));
+    std::srand(mcmc_entropy(rd));   // seed rand() ONCE per chain (see the note at the top of the iteration loop)
     std::uniform_real_distribution<> dis(0.0, 1.0);
     std::vector<PosTree> current_positions(n_sources);
     std::vector<double> random_numbers(n_sources);
     MCMCiteration state_t = initializeState(params, dta->seed);
+    // Search-space membership per tree node, by node index, for the prune loop below (it called is_in_pruned_set, a std::set<string>
+    // lookup, four times per step). 1 = in, 2 = out, 0 = not cached (a node whose index does not map back to it: set lookup as before).
+    // The search space does not change during a chain.
+    vector<char> inSpace;
+    if (dta->tree) {
+        inSpace.assign(dta->tree->nnodes, 0);
+        for (int i = 0; i < dta->tree->nnodes; ++i) {
+            spidir::Node *nd = dta->tree->nodes[i];
+            if (nd && nd->name == i) inSpace[i] = is_in_pruned_set(nd, dta) ? 1 : 2;
+        }
+    }
+    auto inS = [&](spidir::Node *p) -> bool {
+        const int i = p->name;
+        if (i >= 0 && i < (int) inSpace.size() && inSpace[i] && dta->tree->nodes[i] == p) return inSpace[i] == 1;
+        return is_in_pruned_set(p, dta);
+    };
     auto initial_state = state_t;
     state_t_vec.emplace_back(initial_state);
 
-    ofstream mcmcout(num+"Result"+to_string(n_sources)+"_chain"+to_string(chain)+".mcmc");
+    // Written gzip-compressed (ogzstream, from libgab/gzstream) -- matches
+    // the convention the older soibean-facing MCMC writer already uses
+    // further up in this file, and what share/vgan/plottingScripts/
+    // plot_trailmix_trees.py already checks for first (Result*_chain*.mcmc.gz)
+    // before falling back to an uncompressed .mcmc. These files are one row
+    // per MCMC iteration and can get large for long runs, so compressing
+    // them is a meaningful size win with no downstream cost: nothing in
+    // vgan itself reads them back, only external plotting/analysis tools do.
+    ogzstream mcmcout;
+    mcmcout.open((num+"Result"+to_string(n_sources)+"_chain"+to_string(chain)+".mcmc.gz").c_str(), ios::out);
     std::ios_base::sync_with_stdio(false);
     mcmcout.tie(nullptr);
 
@@ -1486,7 +1591,10 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams &pa
     }
     mcmcout << endl;
 
-    ofstream mcmcdetail(num+"Trace"+to_string(n_sources)+".detail.mcmc");
+    ogzstream mcmcdetail;
+    // The file name used to be  Trace<k>.detail.mcmc.gz  for every chain, so each chain reopened (truncated) the previous
+    // chain's file and only the last chain survived. The chain index is now part of the name.
+    mcmcdetail.open((num+"Trace"+to_string(n_sources)+"_chain"+to_string(chain)+".detail.mcmc.gz").c_str(), ios::out);
     for (int sou = 1; sou< n_sources + 1; ++sou){
         mcmcdetail << "Source_" << sou << '\t' << "Node_" << sou << '\t' << "Likelihood" << '\t' << "proportion_" << sou << '\t' << \
                       "branch_position_derived_" << sou << '\t' << "Acceptance_prob" << '\t' << "Move";
@@ -1499,7 +1607,7 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams &pa
 //{
 //#pragma omp critical
         if (iteration % 1000 == 0){
-            cerr << "ITERATION: " << iteration << endl;
+            cerr << "Chain " << (chain + 1) << " of " << params.chains << ", iteration " << iteration << " of " << params.maxIter << endl;
                                   }
 //}
 
@@ -1507,7 +1615,9 @@ std::vector<MCMCiteration> MCMC::run_tree_proportion(RunTreeProportionParams &pa
 
  get_proposal_sd(proposal_sd, acceptance_rate, iteration, params.maxIter, params.burn);
 
- srand(time(0)); // Initialize random seed
+// (srand(time(0)) used to be here, i.e. re-seeded at EVERY iteration: all rand() calls made within the same wall-clock second
+// -- which source to move, the random float, which child to enter at a fork in updatePosition -- replayed the same sequence.
+// The generator is now seeded once, before the loop.)
 
 // Choose a random component index
 unsigned int componentIndex = std::rand() % state_t_1.n_components;
@@ -1528,20 +1638,31 @@ float randomFloat = 0.01 + static_cast<float>(rand()) / (static_cast<float>(RAND
                 if (state_t_1.positions_tree[componentIndex].pos->parent == nullptr) {
 
                     const auto rootChildren = state_t_1.positions_tree[componentIndex].pos->children;
-                    std::uniform_int_distribution<int> distribution(0.0, state_t_1.positions_tree[componentIndex].pos->nchildren);
+                    // uniform_int_distribution is INCLUSIVE at both ends, so the upper limit must be nchildren - 1
+                    // (it was nchildren, which can select one past the last child).
+                    std::uniform_int_distribution<int> distribution(0, state_t_1.positions_tree[componentIndex].pos->nchildren - 1);
                     const unsigned int selectedChildIndex = distribution(gen);
                     state_t_1.positions_tree[componentIndex].pos = rootChildren[selectedChildIndex];
                     double proposed_position_abs = abs(proposed_position);
                     state_t_1.positions_tree[componentIndex].pos_branch = proposed_position_abs;
                 } else {
-                        updatePosition(state_t_1.positions_tree[componentIndex], -proposed_position, false);
+                        // proposed_position is the NEW absolute position on the branch (drawn around the current one) and is
+                        // negative here, so the source must move back by (current position - proposed position), i.e. the
+                        // distance to the start of the branch plus the overshoot |proposed_position|. It used to move back by
+                        // only |proposed_position|, which made the backward and forward moves different kernels.
+                        updatePosition(state_t_1.positions_tree[componentIndex], state_t_1.positions_tree[componentIndex].pos_branch - proposed_position, false);
                 }
             } else {
                 if (proposed_position > state_t_1.positions_tree[componentIndex].pos_branch) {
                     if (state_t_1.positions_tree[componentIndex].pos->isLeaf() && state_t_1.positions_tree[componentIndex].pos_branch == 0.9999999) {
                         continue;
                     } else {
-                        updatePosition(state_t_1.positions_tree[componentIndex], proposed_position, true);
+                        // Forward by the DIFFERENCE between the proposed and the current position. It used to move forward by the
+                        // full proposed position (e.g. from 0.50 with proposal 0.52 it moved by 0.52 instead of 0.02), so the
+                        // forward kernel was much wider than the backward one and the proposal was not symmetric; the acceptance
+                        // ratio has no Hastings correction, so the chain did not target the posterior. With displacements measured
+                        // from the current position the proposal is a symmetric random walk on the tree.
+                        updatePosition(state_t_1.positions_tree[componentIndex], proposed_position - state_t_1.positions_tree[componentIndex].pos_branch, true);
                     }
                 } else {
                     state_t_1.positions_tree[componentIndex].pos_branch = proposed_position;
@@ -1578,7 +1699,7 @@ while (!pruned && iteration_counter < max_prune_iterations) {
 
     // Check if all positions are pruned
     for (auto &p : state_t_1.positions_tree) {
-        if (!is_in_pruned_set(p.pos, dta)) {
+        if (!inS(p.pos)) {
             pruned = false; // Found an unpruned position
         }
     }
@@ -1586,7 +1707,7 @@ while (!pruned && iteration_counter < max_prune_iterations) {
      // Check if all positions are pruned
     for (auto &p : state_t_1.positions_tree) {
         if (p.pos->parent){
-           if (!is_in_pruned_set(p.pos->parent, dta)) {
+           if (!inS(p.pos->parent)) {
                pruned = false; // Found an unpruned position
            }
                           }
@@ -1614,6 +1735,7 @@ while (!pruned && iteration_counter < max_prune_iterations) {
     }
 
     iteration_counter++; // Increment at the end of each iteration
+    ++prune_steps;
 
     if (iteration_counter == max_prune_iterations) {
         //std::cerr << "MAX PRUNE ITERATIONS REACHED. Proceeding with current positions." << std::endl;
@@ -1623,12 +1745,12 @@ while (!pruned && iteration_counter < max_prune_iterations) {
     // Check if all positions are pruned
     for (auto &p : state_t_1.positions_tree) {
         //if (!is_in_pruned(p.pos, dta->depth, dta, depths_used_placeholder)) {
-         if (!is_in_pruned_set(p.pos, dta)) {
+         if (!inS(p.pos)) {
             pruned = false; // Found an unpruned position
           }
 
          if (p.pos->parent){
-             if(!is_in_pruned_set(p.pos->parent, dta)){
+             if(!inS(p.pos->parent)){
                  pruned = false;
              }
          }
@@ -1652,217 +1774,7 @@ while (!pruned && iteration_counter < max_prune_iterations) {
             }
         }
 
-        unsigned int read_counter=0;
-        double logLike = 0.0;
-
-        #pragma omp parallel for num_threads(dta->n_threads) reduction(+:logLike)
-        for (auto read : *(params.align))
-        {
-            read_counter++;
-            bool safe=true;
-
-            double readLogLike =  0.0;
-            double readLogLikeP = 0.0;
-
-////////////////////////////////////////////////////////////// SINGLE SOURCE //////////////////////////////////////////////////////////
-
-// Apply bounds to readLogLikeP
-const double minLogValue = log(0.0000001); // Lower bound to prevent extremely small values
-const double maxLogValue = log(0.9999999); // Upper bound
-
-            if (pathNames.size() == 1)
-            {
-                const double t = state_t_1.positions_tree[0].pos->dist;
-                const double t1 = state_t_1.positions_tree[0].pos_branch * t;
-                const double t2 = t - t1;
-
-                bool loopentered=false;
-
-if (read->detailMap.find(pathNames[0]) == read->detailMap.end()) {
-    cerr << "Missing key in detailMap for path: " << pathNames[0] << endl;
-    throw runtime_error("Missing key");
-} else {
-    int lc = 0;
-    for (unsigned int basevec = 0; basevec < read->detailMap[pathNames[0]].size(); ++basevec) {
-        for (int base = 0; base < read->detailMap[pathNames[0]][basevec].size(); ++base) {
-            loopentered = true;
-            ++lc;
-            if (read->detailMap[pathNames[0]][basevec][base].pathSupport) {
-                double mutationLogLikelihood = computeBaseLogLike(dta, read, params, basevec, base, pathNames[0], t2, t, dta->cont_mode);
-                 readLogLike += read->detailMap[pathNames[0]][basevec][base].logLikelihood + mutationLogLikelihood;
-            } else {
-                 readLogLike += read->detailMap[pathNames[0]][basevec][base].logLikelihood;
-            }
-        }
-    }
-}
-
-
-
-if (readLogLike > maxLogValue) {
-    readLogLike = maxLogValue;
-} else if (readLogLike < minLogValue) {
-    readLogLike = minLogValue;
-}
-
-if (read->detailMap.find(parentpathNames[0]) == read->detailMap.end()) {
-    cerr << "Missing key in detailMap for parent path: " << parentpathNames[0] << endl;
-    throw runtime_error("Missing key");
-} else {
-    int plc = 0;
-    for (unsigned int basevec = 0; basevec < read->detailMap[parentpathNames[0]].size(); ++basevec) {
-        for (int base = 0; base < read->detailMap[parentpathNames[0]][basevec].size(); ++base) {
-            ++plc;
-            if (read->detailMap[parentpathNames[0]][basevec][base].pathSupport) {
-                double mutationLogLikelihood = computeBaseLogLike(dta, read, params, basevec, base, parentpathNames[0], t1, t, dta->cont_mode);
-                readLogLikeP += read->detailMap[parentpathNames[0]][basevec][base].logLikelihood + mutationLogLikelihood;
-            } else {
-                readLogLikeP += read->detailMap[parentpathNames[0]][basevec][base].logLikelihood;
-            }
-        }
-    }
-}
-
-if (readLogLikeP > maxLogValue) {
-    readLogLikeP = maxLogValue;
-} else if (readLogLikeP < minLogValue) {
-    readLogLikeP = minLogValue;
-}
-
-        // Compute intermediate values as before
-        double interc2 = log(state_t_1.positions_tree[0].pos_branch) + readLogLike;
-        double interp2 = log(1 - state_t_1.positions_tree[0].pos_branch) + readLogLikeP;
-        double max_val = std::max(interc2, interp2);
-        double inter = max_val + log(exp(interc2 - max_val) + exp(interp2 - max_val));
-
-        logLike += inter;
-
-if (!pruned && dta->depth != -1){logLike = -std::numeric_limits<double>::max();}
-
-//cerr << "LL: " << logLike << "  p: " << exp(logLike) << endl;
-
-            }
-
-/////////////////////////////////////////////////////////////// END SINGLE SOURCE //////////////////////////////////////////////////////
-
-            else
-            {
-////////////////////////////////////////////////////////////// BEGIN MULTI SOURCE ///////////////////////////////////////////////////////
-
-                double inter = -std::numeric_limits<double>::infinity();
-
-//////////////////////////////////////////////// CONT MODE ///////////////////////////////////////
-
-if (pathNames.size() == 2) {
-
-    // Handling the specific case when there are exactly two sources and cont_mode is true
-    for (unsigned int y = 0; y < pathNames.size(); ++y) {
-        double readLogLike = 0.0;
-        double readLogLikeP = 0.0;
-        double t = state_t_1.positions_tree[y].pos->dist;
-        // Handle special cases for t
-        if (t == 0.0) { t = 0.00000001; }
-        double t1 = state_t_1.positions_tree[y].pos_branch * t;
-        double t2 = t - t1;
-        if (state_t_1.positions_tree[y].pos_branch == 1.0) {
-            state_t_1.positions_tree[y].pos_branch = 0.999999;
-        }
-
-auto itPath = read->detailMap.find(pathNames[y]);
-
-
-int lc = 0;
-for (unsigned int basevec = 0; basevec < read->detailMap[pathNames[y]].size(); ++basevec) {
-    // Pre-check to ensure the key exists before accessing its value
-
-    if (itPath == read->detailMap.end()) {
-        cerr << "Missing key in detailMap: " << pathNames[y] << endl;
-        break; // Exit the loop if the key is missing
-    }
-
-        for (unsigned int base = 0; base < itPath->second[basevec].size(); ++base) {
-    ++lc;
-
-    double logLikelihoodValue = (dta->is_ancient_vec[y] && dta->cont_mode) ?
-                                itPath->second[basevec][base].logLikelihood :
-                                itPath->second[basevec][base].logLikelihoodNoDamage;
-
-    if (itPath->second[basevec][base].pathSupport) {
-        // When path support is true, use the Markov logic (mutation -> damage)
-        double mutationLogLikelihood = computeBaseLogLike(dta, read, params, basevec, base, pathNames[y], t2, t, dta->cont_mode);
-
-        // Combine mutation and damage (if ancient)
-        readLogLike += mutationLogLikelihood + logLikelihoodValue;
-    } else {
-        // When path support is not true, just use the precomputed log likelihood
-        readLogLike += logLikelihoodValue;
-    }
-  }
-}
-
-// Apply bounds to readLogLikeP
-const double minLogValue = log(0.0000000001); // Lower bound to prevent extremely small values
-const double maxLogValue = log(0.9999999999); // Upper bound
-
-if (readLogLike > maxLogValue) {
-    readLogLike = maxLogValue;
-} else if (readLogLike < minLogValue) {
-    readLogLike = minLogValue;
-}
-
-auto itParentPath = read->detailMap.find(parentpathNames[y]);
-
-
-if (itParentPath == read->detailMap.end()) {
-    cerr << "Missing key in detailMap: " << parentpathNames[y] << endl;
-} else {
-    for (unsigned int basevec = 0; basevec < itParentPath->second.size(); ++basevec) {
-        for (unsigned int base = 0; base < itParentPath->second[basevec].size(); ++base) {
-
-            double parentLogLikelihoodValue = (dta->is_ancient_vec[y] && dta->cont_mode) ?
-                                              itParentPath->second[basevec][base].logLikelihood :
-                                              itParentPath->second[basevec][base].logLikelihoodNoDamage;
-
-            if (itParentPath->second[basevec][base].pathSupport) {
-                // When path support is true, use the Markov logic (mutation -> damage)
-                double mutationLogLikelihood = computeBaseLogLike(dta, read, params, basevec, base, parentpathNames[y], t1, t, dta->cont_mode);
-
-                // Combine mutation and damage (if ancient)
-                readLogLikeP += mutationLogLikelihood + parentLogLikelihoodValue;
-            } else {
-                // When path support is not true, just use the precomputed log likelihood
-                readLogLikeP += parentLogLikelihoodValue;
-            }
-        }
-    }
-}
-
-
-if (readLogLikeP > maxLogValue) {
-    readLogLikeP = maxLogValue;
-} else if (readLogLikeP < minLogValue) {
-    readLogLikeP = minLogValue;
-}
-
-        // Compute intermediate values as before
-        double interc2 = log(state_t_1.positions_tree[y].pos_branch) + readLogLike;
-        double interp2 = log(1 - state_t_1.positions_tree[y].pos_branch) + readLogLikeP;
-        double inter2 = oplusnatl(interc2, interp2);
-        auto intersum = inter2 + log(state_t_1.proportions[y]);
-        inter = oplusInitnatl(inter, intersum);
-
-if (!pruned && dta->depth != -1){logLike = -std::numeric_limits<double>::max();}
-
-    }
-    logLike += inter;
-
-}
-                 //////////////////////////////////////// END CONT MODE /////////////////////////////////////////////////////////
-}
-//////////////////////////////////////////////////////////  END MULTI SOURCE ///////////////////////////////////////////////////////////////////////
-
-            }
-//////////////////////////////////////////////////////////  END LOOP OVER READS ///////////////////////////////////////////////////////////////////////
+        double logLike = eval_state_loglik(params, state_t_1, pathNames, parentpathNames, pruned, dta, nullptr);
 
 #ifdef VERBOSE_MCMC
          //if (logLike >= 0.0){throw runtime_error("SINGLE SOURCE SHOULDNT HAPPEN");}
@@ -1893,7 +1805,9 @@ double acceptance_prob = (std::isinf(state_t_1.logLike) && state_t_1.logLike < 0
                 int source_counter=0;
                 for (auto & p : state_t_1.positions_tree){
 
-                    mcmcout << setprecision(14) << dta->originalPathNames[p.pos->longname] << '\t' << p.pos->name  << '\t' << state_t.logLike << '\t' << p.theta << '\t' << p.pos_branch;
+                    // state_t is still the PREVIOUS state here; the row holds the parameters of the NEW state (state_t_1), so its
+                    // log-likelihood must be state_t_1.logLike (it used to log the previous state's value).
+                    mcmcout << setprecision(14) << dta->originalPathNames[p.pos->longname] << '\t' << p.pos->name  << '\t' << state_t_1.logLike << '\t' << p.theta << '\t' << p.pos_branch;
                     mcmcdetail << std::setprecision(14) << dta->originalPathNames[p.pos->longname]  << '\t' << p.pos->name  << '\t' << state_t_1.logLike << '\t' << p.theta << \
                                                    '\t' <<  p.pos_branch << '\t' << acceptance_prob << '\t' << "accepted";
 
@@ -1937,6 +1851,14 @@ double acceptance_prob = (std::isinf(state_t_1.logLike) && state_t_1.logLike < 0
     mcmcdetail << std::endl;
 }
 
+            // A rejected proposal means the chain STAYS in state_t for this iteration, so that state must be counted again.
+            // state_t_vec used to get a row only on acceptance, so the summary statistics (BaseProportionEstimates.txt,
+            // BranchEstimate.txt, ESS, R-hat) were computed over accepted states only, which is not a sample from the posterior
+            // (states from which moves are rarely accepted were under-counted). The .mcmc.gz files already had one row per iteration.
+            if (iteration >= params.burn) {
+                state_t_vec.emplace_back(state_t);
+            }
+
             total_proposals++;
         }
 
@@ -1953,7 +1875,271 @@ if (state_t_vec.empty()){
 cerr << "State_t_vec is empty!" << endl;
 //throw runtime_error("State_t_vec is empty!");
 }
+if (!params.align->empty() && (*params.align)[0]->tm) {
+    const tmpc::Model &TM = *(*params.align)[0]->tm;
+    size_t kept = 0;
+    for (char c : TM.keep) kept += c;
+    cerr << "[chain " << (chain + 1) << "] path membership built on first visit for " << TM.nBuilt << " of " << kept
+         << " precomputed paths (" << TM.keep.size() << " in the path list); likelihood evaluations " << tmCache.evals
+         << ", per-source sums reused " << tmCache.hits << ", computed " << tmCache.misses << "; prune-loop steps " << prune_steps
+         << "; evaluations with a missing parent path " << tmMissingEvals << endl;
+}
 
 return state_t_vec;
 
 }
+// The sampler's likelihood of one state (formerly inline in run_tree_proportion; same OpenMP loop and reduction, same order of
+// operations per read). The per-read data come from the compact precompute (TMPrecompute.h): a path's columns are the read's
+// columns with the supported/unsupported case chosen per chunk by the path's membership bit set. Lookup semantics of the old
+// unordered_map<path, ...> are kept: a name absent from the precompute contributes nothing; the multi-source child lookup used
+// operator[] and so inserted it (tmInserted), the parent lookups print "Missing key in detailMap" when it is absent.
+// Kernel (bit-identical): the HKY rows are built once per branch time (tmHkyTable), the per-read sums of a source whose node and
+// branch position did not change are taken from tmCache (multi-source branch), per-source constants (log of the branch position
+// and of the proportion) are computed once (same calls, same arguments).
+double MCMC::eval_state_loglik(RunTreeProportionParams &params, MCMCiteration &state_t_1, const vector<string> &pathNames, const vector<string> &parentpathNames,
+                               bool pruned, shared_ptr<Trailmix_struct> &dta, vector<double> *per_read) {
+    const vector<AlignmentInfo*> &reads = *(params.align);
+    const tmpc::Model *M = reads.empty() ? nullptr : reads[0]->tm.get();
+    const size_t k = pathNames.size();
+    const long n = (long) reads.size();
+    // the paths of the current state (the "vicinity"): slot and membership, built here (single-threaded) on first visit
+    vector<int> cslot(k, -1), pslot(k, -1);
+    vector<const uint64_t*> cbits(k, nullptr), pbits(k, nullptr);
+    if (M) {
+        for (size_t y = 0; y < k; ++y) {
+            cslot[y] = M->slot(pathNames[y]);
+            pslot[y] = M->slot(parentpathNames[y]);
+            if (cslot[y] >= 0 && M->keep[cslot[y]]) cbits[y] = M->membership(cslot[y]);
+            if (pslot[y] >= 0 && M->keep[pslot[y]]) pbits[y] = M->membership(pslot[y]);
+        }
+    }
+    if (per_read) per_read->assign(reads.size(), 0.0);
+    vector<unsigned char> missP(k, 0);   // a read's parent path was missing (set inside the read loops)
+    auto report_missing = [&]() {
+        bool any = false;
+        for (size_t y = 0; y < k; ++y) {
+            if (!missP[y]) continue;
+            any = true;
+            if (tmMissingReported.insert(parentpathNames[y]).second)
+                cerr << "Missing key in detailMap: " << parentpathNames[y] << " (printed once per name and chain)" << endl;
+        }
+        if (any) ++tmMissingEvals;
+    };
+    const double minLogValue = log(0.0000000001); // Lower bound to prevent extremely small values
+    const double maxLogValue = log(0.9999999999); // Upper bound
+    double logLike = 0.0;
+    if (n == 0) return logLike;
+    ++tmCache.evals;
+
+    if (k == 1) {
+        ////////////////////////////////////////////////////////// SINGLE SOURCE //////////////////////////////////////////////////////
+        const double t = state_t_1.positions_tree[0].pos->dist;
+        const double t1 = state_t_1.positions_tree[0].pos_branch * t;
+        const double t2 = t - t1;
+        TMHky Hc, Hp;
+        tmHkyTable(params, t2, Hc);
+        tmHkyTable(params, t1, Hp);
+        const bool anc = dta->is_ancient_vec[0];
+        const double lpb = log(state_t_1.positions_tree[0].pos_branch);
+        const double l1pb = log(1 - state_t_1.positions_tree[0].pos_branch);
+
+        #pragma omp parallel for num_threads(dta->n_threads) reduction(+:logLike)
+        for (long j = 0; j < n; ++j)
+        {
+            AlignmentInfo *read = reads[j];
+            const tmpc::Read &R = M->store->reads[read->tmRead];
+            double readLogLike =  0.0;
+            double readLogLikeP = 0.0;
+            // ajvar precomputes only the pruned paths: a missing key adds no term (the proposal lies outside the search space and
+            // is rejected by the pruned check, logLike = -max)
+            if (tmPresent(read, cslot[0], pathNames[0])) {
+                tmPathAddTab(readLogLike, *M, R, cbits[0], Hc, anc);
+            }
+            if (readLogLike > maxLogValue) {
+                readLogLike = maxLogValue;
+            } else if (readLogLike < minLogValue) {
+                readLogLike = minLogValue;
+            }
+            if (!tmPresent(read, pslot[0], parentpathNames[0])) {
+                #pragma omp atomic write
+                missP[0] = 1;   // reported after the loop (once per name per chain)
+            } else {
+                tmPathAddTab(readLogLikeP, *M, R, pbits[0], Hp, anc);
+            }
+            if (readLogLikeP > maxLogValue) {
+                readLogLikeP = maxLogValue;
+            } else if (readLogLikeP < minLogValue) {
+                readLogLikeP = minLogValue;
+            }
+            double interc2 = lpb + readLogLike;
+            double interp2 = l1pb + readLogLikeP;
+            double max_val = std::max(interc2, interp2);
+            double inter = max_val + log(exp(interc2 - max_val) + exp(interp2 - max_val));
+
+            logLike += inter;
+            if (per_read) (*per_read)[j] = inter;
+
+            if (!pruned && dta->depth != -1){logLike = -std::numeric_limits<double>::max();}
+        }
+        report_missing();
+        return logLike;
+    }
+    if (k < 2) return logLike;
+
+    ////////////////////////////////////////////////////////// MULTI SOURCE (k >= 2) //////////////////////////////////////////////////
+    // Mixture over the sources: per read  log sum_y theta_y [ bp_y P(read | child path, t2) + (1 - bp_y) P(read | parent path, t1) ].
+    // Per source: branch times as before (t = 0 -> 1e-8). A branch position of exactly 1.0 is set to 0.999999 by the first read
+    // the loop processes (read 0 with one thread): that read used t1 = t, the others t1 = 0.999999 t, all use log(0.999999).
+    struct Src {
+        TMHky Hc, Hp, Hc0, Hp0;   // tables for t2 / t1 (and, bp == 1.0, for read 0)
+        bool first_special = false;
+        bool anc = false;
+        double lpb, l1pb, lth;
+        TMCacheEntry *hit = nullptr, *fill = nullptr;
+    };
+    vector<Src> S(k);
+    // cache validity: same precompute, same reads, same base frequencies
+    {
+        std::array<double, 7> fk = {params.freqs['R'], params.freqs['Y'], params.freqs['M'], params.freqs['A'], params.freqs['C'], params.freqs['G'], params.freqs['T']};
+        if (tmCache.model != (const void *) M || tmCache.uid != M->uid || tmCache.align != (const void *) params.align || tmCache.n != (size_t) n
+            || memcmp(fk.data(), tmCache.freq.data(), sizeof(double) * 7) != 0) {
+            tmCache.model = (const void *) M; tmCache.uid = M->uid; tmCache.align = (const void *) params.align; tmCache.n = (size_t) n; tmCache.freq = fk;
+            tmCache.src.clear();
+        }
+        if (tmCache.src.size() < k) tmCache.src.resize(k);
+    }
+    for (size_t y = 0; y < k; ++y) {
+        Src &s = S[y];
+        double t = state_t_1.positions_tree[y].pos->dist;
+        if (t == 0.0) { t = 0.00000001; }
+        const double bp0 = state_t_1.positions_tree[y].pos_branch;
+        double t1 = bp0 * t;
+        double t2 = t - t1;
+        s.anc = dta->is_ancient_vec[y];
+        if (bp0 == 1.0) {
+            s.first_special = true;
+            tmHkyTable(params, t2, s.Hc0);
+            tmHkyTable(params, t1, s.Hp0);
+            state_t_1.positions_tree[y].pos_branch = 0.999999;
+            t1 = state_t_1.positions_tree[y].pos_branch * t;
+            t2 = t - t1;
+        }
+        const double bp = state_t_1.positions_tree[y].pos_branch;
+        s.lpb = log(bp);
+        s.l1pb = log(1 - bp);
+        s.lth = log(state_t_1.proportions[y]);
+        // cache lookup (not for the bp == 1.0 case: its read 0 differs from the others)
+        uint64_t bits; memcpy(&bits, &bp, sizeof bits);
+        const void *node = (const void *) state_t_1.positions_tree[y].pos;
+        auto &ent = tmCache.src[y];
+        if (!s.first_special) {
+            for (auto &e : ent)
+                if (e.valid && e.node == node && e.bpBits == bits && e.anc == s.anc) { s.hit = &e; break; }
+        }
+        if (s.hit) {
+            s.hit->stamp = ++tmCache.clock;
+            ++tmCache.hits;
+        } else {
+            ++tmCache.misses;
+            tmHkyTable(params, t2, s.Hc);
+            tmHkyTable(params, t1, s.Hp);
+            if (!s.first_special) {
+                TMCacheEntry &e = (!ent[0].valid || (ent[1].valid && ent[0].stamp <= ent[1].stamp)) ? ent[0] : ent[1];
+                e.valid = false;
+                e.node = node; e.bpBits = bits; e.anc = s.anc;
+                e.rl.resize(n); e.rlp.resize(n);
+                s.fill = &e;
+            }
+        }
+    }
+
+        #pragma omp parallel for num_threads(dta->n_threads) reduction(+:logLike)
+        for (long j = 0; j < n; ++j)
+        {
+            AlignmentInfo *read = reads[j];
+            const tmpc::Read &R = M->store->reads[read->tmRead];
+            double inter = -std::numeric_limits<double>::infinity();
+
+    for (unsigned int y = 0; y < k; ++y) {
+        const Src &s = S[y];
+        double readLogLike = 0.0;
+        double readLogLikeP = 0.0;
+        if (s.hit) {
+            readLogLike = s.hit->rl[j];
+            readLogLikeP = s.hit->rlp[j];
+        } else {
+            const bool r0 = s.first_special && j == 0;
+            // child path: the old loop condition used detailMap[path] (operator[]), which inserted an absent name
+            if (!tmPresent(read, cslot[y], pathNames[y])) {
+                read->tmInserted.push_back(pathNames[y]);
+            } else {
+                tmPathAddTab(readLogLike, *M, R, cbits[y], r0 ? s.Hc0 : s.Hc, s.anc);
+            }
+            if (readLogLike > maxLogValue) {
+                readLogLike = maxLogValue;
+            } else if (readLogLike < minLogValue) {
+                readLogLike = minLogValue;
+            }
+            if (!tmPresent(read, pslot[y], parentpathNames[y])) {
+                #pragma omp atomic write
+                missP[y] = 1;   // reported after the loop (once per name per chain)
+            } else {
+                tmPathAddTab(readLogLikeP, *M, R, pbits[y], r0 ? s.Hp0 : s.Hp, s.anc);
+            }
+            if (readLogLikeP > maxLogValue) {
+                readLogLikeP = maxLogValue;
+            } else if (readLogLikeP < minLogValue) {
+                readLogLikeP = minLogValue;
+            }
+            if (s.fill) { s.fill->rl[j] = readLogLike; s.fill->rlp[j] = readLogLikeP; }
+        }
+
+        double interc2 = s.lpb + readLogLike;
+        double interp2 = s.l1pb + readLogLikeP;
+        double inter2 = oplusnatl(interc2, interp2);
+        auto intersum = inter2 + s.lth;
+        inter = oplusInitnatl(inter, intersum);
+
+        if (!pruned && dta->depth != -1){logLike = -std::numeric_limits<double>::max();}
+    }
+    logLike += inter;
+    if (per_read) (*per_read)[j] = inter;
+        }
+    for (size_t y = 0; y < k; ++y) if (S[y].fill) { S[y].fill->valid = true; S[y].fill->stamp = ++tmCache.clock; }
+    report_missing();
+    return logLike;
+}
+
+#ifdef AJVAR_DEBUG_HOOKS
+// Verification harness (debug_score.h): the chain's likelihood of one state with one thread, as in ajvar's forked chains.
+// `pruned` is the result of the prune loop's final check.
+double MCMC::debug_state_loglik(RunTreeProportionParams &params, MCMCiteration &state_t_1, shared_ptr<Trailmix_struct> &dta, vector<double> &per_read) {
+    vector<string> pathNames;
+    vector<string> parentpathNames;
+    bool pruned = true;
+    for (auto &p : state_t_1.positions_tree) {
+        if (!is_in_pruned_set(p.pos, dta)) pruned = false;
+        if (p.pos->parent && !is_in_pruned_set(p.pos->parent, dta)) pruned = false;
+    }
+    for (auto & p : state_t_1.positions_tree) {
+        pathNames.emplace_back(p.pos->longname);
+        if (p.pos->parent != nullptr) {
+            parentpathNames.emplace_back(p.pos->parent->longname);
+        } else {
+            if (p.pos->longname == "") {
+                cerr << "Node number: " << p.pos->name << endl;
+                throw runtime_error("Longname is empty 2");
+            }
+            parentpathNames.emplace_back(p.pos->longname);
+        }
+    }
+    const int saved_threads = dta->n_threads;
+    dta->n_threads = 1;
+    double ll = 0;
+    try {
+        ll = eval_state_loglik(params, state_t_1, pathNames, parentpathNames, pruned, dta, &per_read);
+    } catch (...) { dta->n_threads = saved_threads; throw; }
+    dta->n_threads = saved_threads;
+    return ll;
+}
+#endif // AJVAR_DEBUG_HOOKS

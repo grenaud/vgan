@@ -13,6 +13,7 @@
 #include "AlignmentInfo.h"
 #include "Trailmix_struct.h"
 #include "miscfunc.h"
+#include "fastq_order.h"
 #define VERBOSE
 
 using namespace std;
@@ -120,6 +121,22 @@ function<void(vg::Alignment&)> lambda = [&n_reads, &read_vec, &dump_json, &json_
 };
 
     vg::get_input_file("-", [&](istream& in) {vg::io::for_each(in, lambda);});
+    // The mapper writes the alignments in thread-completion order (differs between runs); put them back into the FASTQ input order
+    // (fastq_order.h, as ajvar does) so that the precompute (it reads the GAM emitted below) and the sampler's sums do not depend on it.
+    // A GAM given with -g keeps its own order.
+    if (dta->running_trailmix && dta->gamfilename.empty() && !dta->fastq1filename.empty() && !to_emit.empty()) {
+        size_t unmatched = 0;
+        vector<size_t> perm;
+        try {
+            perm = fqorder::input_order(to_emit, dta->fastq1filename, dta->fastq2filename, &unmatched);
+        } catch (...) {
+            std::cin.rdbuf(normal_cin);          // do not leave std::cin pointing at the local stream
+            throw;
+        }
+        fqorder::apply_order(to_emit, perm);
+        fqorder::apply_order(*read_vec, perm);
+        if (unmatched) cerr << "[TrailMix] Warning: " << unmatched << " alignments have a read name that is not in the FASTQ input; they are placed last, by name" << endl;
+    }
 if (dta->running_trailmix){
     emitter.emit_mapped_single(move(to_emit));
                           }

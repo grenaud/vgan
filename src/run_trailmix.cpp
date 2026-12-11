@@ -11,6 +11,9 @@
 #include "MCMC.h"
 #include "trailmix_functions.h"
 #include "precompute.h"
+#ifdef AJVAR_DEBUG_HOOKS
+#include "debug_score.h"
+#endif
 #include "writeDeconvolvedReads.h"
 #include "Dup_Remover.h"
 
@@ -56,6 +59,13 @@ void Trailmix::run_mcmc(shared_ptr<Trailmix_struct>& dta) {
 
     initializeParams(params, dta);
 
+    if (dta->gamfilename != "") {
+        ifstream gam_check(dta->gamfilename);
+        if (!gam_check.good()) {
+            throw runtime_error("Cannot read the GAM input file " + dta->gamfilename + " (-g): it does not exist or is not readable");
+        }
+    }
+
     string first_fifo = dta->tmpdir + random_string(9);
     dta->fifo_A = first_fifo.c_str();
     mkfifo(dta->fifo_A, 0666);
@@ -69,6 +79,15 @@ void Trailmix::run_mcmc(shared_ptr<Trailmix_struct>& dta) {
     if (dta->pid1 == 0) {
         if (dta->gamfilename == "") {
             Trailmix::map_giraffe("", dta);
+        } else {
+            // GAM input: nothing to map, but readGAM() below reads from fifo_A and blocks
+            // until a writer opens it, so pass the file through the pipe.
+            ifstream gam_in(dta->gamfilename, ios::binary);
+            ofstream gam_fifo(dta->fifo_A, ios::binary);
+            char buf[1 << 16];
+            while (gam_in.read(buf, sizeof(buf)) || gam_in.gcount() > 0) {
+                gam_fifo.write(buf, gam_in.gcount());
+            }
         }
         exit(0);
     }
@@ -225,6 +244,15 @@ void Trailmix::run_mcmc(shared_ptr<Trailmix_struct>& dta) {
 
     cerr << "Precomputing..." << endl;
     auto gam = precompute_GAM_trailmix(dta);
+#ifdef AJVAR_DEBUG_HOOKS
+    if (std::getenv("AJVAR_DEBUG_SCORE_STATES")) {   // verification harness (debug_score.h)
+        RunTreeProportionParams dparams(dta->tree);
+        initializeParams(dparams, dta);
+        dparams.align = gam;
+        const char *po = std::getenv("AJVAR_DEBUG_SCORE_OUT");
+        dbg_score_states(dta, dparams, string(po ? po : prefix.c_str()) + "_trailmix", [](size_t, const DbgState &, FILE *) {});
+    }
+#endif
     cerr << "Done with precomputations" << endl;
 
     double max_posterior = -1.0; // Start with a very low value; assuming posterior probabilities are non-negative
@@ -430,5 +458,56 @@ void Trailmix::run_mcmc(shared_ptr<Trailmix_struct>& dta) {
     }
 
     diagnostics.close();
+
+    write_summary(dta);
+}
+
+void Trailmix::write_summary(shared_ptr<Trailmix_struct> &dta) {
+    const string path = dta->TM_outputfilename + "summary.txt";
+    ofstream out(path);
+    if (!out) {
+        cerr << "[TrailMix] Warning: could not write run summary: " << path << endl;
+        return;
+    }
+
+    time_t now = time(nullptr);
+    string timestamp = ctime(&now);
+    if (!timestamp.empty() && timestamp.back() == '\n') {timestamp.pop_back();}
+
+    // Plain "key: value" lines, one per line -- trivial for both humans and
+    // the plotting script (plot_trailmix_trees.py) to parse. "database_tree"
+    // is the field the plotting script relies on to auto-configure itself
+    // from just an output prefix: it is the exact tree (haps.treefile from
+    // the --tm-files database) that the MCMC placements' internal node names
+    // refer to, as opposed to any separately-rerooted tree used only for
+    // display.
+    out << "# TrailMix run summary\n";
+    out << "date: " << timestamp << "\n";
+    out << "output_prefix: " << dta->TM_outputfilename << "\n";
+    out << "sample: " << dta->samplename << "\n";
+    out << "input_fastq1: " << dta->fastq1filename << "\n";
+    out << "input_fastq2: " << dta->fastq2filename << "\n";
+    out << "input_gam: " << dta->gamfilename << "\n";
+    out << "k: " << dta->k << "\n";
+    out << "chains: " << dta->chains << "\n";
+    out << "iterations: " << dta->iter << "\n";
+    out << "burnin: " << dta->burnin << "\n";
+    out << "depth: " << dta->depth << "\n";
+    out << "contamination_mode: " << (dta->cont_mode ? "true" : "false") << "\n";
+    out << "rand_start: " << (dta->randStart ? "true" : "false") << "\n";
+
+    out << "is_ancient:";
+    for (size_t i = 0; i < dta->is_ancient_vec.size(); ++i) {
+        out << (i == 0 ? " " : ",") << (dta->is_ancient_vec[i] ? "1" : "0");
+    }
+    out << "\n";
+
+    out << "database_dir: " << dta->graph_dir << "\n";
+    out << "database_prefix: " << dta->graph_prefix << "\n";
+    out << "database_tree: " << dta->treePath << "\n";
+    out << "n_threads: " << dta->n_threads << "\n";
+
+    out.close();
+    cerr << "[TrailMix] Wrote run summary: " << path << endl;
 }
 

@@ -8,10 +8,27 @@
 #include <boost/math/special_functions/gamma.hpp>
 //#include "TrailMix.h"
 #include "Trailmix_struct.h"
+#include "TMPrecompute.h"
 //#include "tree.h"
 #include <vector>
+#include <random>
+#include <unordered_set>
 
-
+// Deterministic chains (ajvar --seed, or the verification hook AJVAR_DEBUG_CHAIN_SEED of an AJVAR_DEBUG_HOOKS build): when a chain entropy source is installed,
+// every hardware-entropy draw of the TrailMix chain (std::random_device) comes from it instead, a std::mt19937_64 seeded with
+// seed * 1000003 + chain index (run_tree_proportion), so a run can be repeated and two builds compared trace by trace.
+// Default (no seed): each chain draws one 64-bit seed from std::random_device and then runs this same seeded path (see run_tree_proportion).
+inline std::mt19937_64 *&mcmc_entropy_source() { static std::mt19937_64 *src = nullptr; return src; }
+inline unsigned long long &mcmc_chain_seed_override() { static unsigned long long s = 0; return s; }   // 0: none (ajvar --seed sets it)
+inline unsigned int mcmc_entropy(std::random_device &rd) { std::mt19937_64 *s = mcmc_entropy_source(); return s ? (unsigned int) ((*s)() >> 32) : rd(); }
+// as mcmc_entropy, but constructs the std::random_device only when it is used (seeded chains do not need one)
+inline unsigned int mcmc_entropy_draw() {
+    std::mt19937_64 *s = mcmc_entropy_source();
+    if (s) return (unsigned int) ((*s)() >> 32);
+    std::random_device rd;
+    return rd();
+}
+inline std::mt19937 &mcmc_sample_normal_seeded_gen() { static std::mt19937 g; return g; }
 
 //#define DEBUGHKY
 //#define DEBUGPAIN3
@@ -63,7 +80,9 @@ typedef struct MCMCiteration {
 class MCMC {
 
 double proposal_sd = 1.0; // proposal SD
-double kappa = 1/22;
+// HKY transition/transversion ratio. Must equal the 22 used to normalize mu (see initializeParams / soibean.cpp);
+// the previous "1/22" was integer division, i.e. 0, which made transitions far LESS likely than transversions.
+double kappa = 22.0;
 double factor = pow(15.0, 15);
 
 
@@ -90,6 +109,11 @@ public:
     // Kept alongside (not replacing) the soibean-facing overload above.
     std::vector<MCMCiteration> run_tree_proportion(RunTreeProportionParams &params, std::vector<MCMCiteration> &state_t_vec, const bdsg::HashGraph& graph, \
                              const vector<vector<string>> &nodepaths, string num, shared_ptr<Trailmix_struct> &dta, bool running_trailmix, int chain);
+
+#ifdef AJVAR_DEBUG_HOOKS
+    // verification harness (debug_score.h): the chain's likelihood of one state, single-threaded; per_read = the per-read terms
+    double debug_state_loglik(RunTreeProportionParams &params, MCMCiteration &state_t_1, shared_ptr<Trailmix_struct> &dta, vector<double> &per_read);
+#endif
 
     void updatePosition(PosTree &current_position, double move_distance, bool move_forward);
     //double moveBackward(PosTree &current_position, double move_distance_abs);
@@ -129,6 +153,25 @@ public:
 
 
 
+    // =================================================================================================================
+    // SOIBEAN FIX [FIX 5] -- ported from the TrailMix overload below (see also the [FIX 1-4] notes above analyse_GAM in
+    // getLCAfromGAM.h, which produces the per-base data used here).
+    //
+    // Per-base likelihood of the read base given the reference base of this path and the time t spent on the branch:
+    //     P(read | ref, t) = SUM_bs  P_HKY(bs | ref, t) * P(read | bs)
+    // P_HKY is computed below. P(read | bs) = deamination then sequencing error, for each of the four possible
+    // post-mutation bases bs, comes precomputed from analyse_GAM in detail.damageSeqErrProb[bs].
+    //
+    // What was wrong:
+    //   (1) The loop that combined the HKY probabilities used  (1 - branch_len)  when the base matched and  branch_len/3
+    //       when it did not. branch_len is `con`, which soibean.cpp sets to the SHORTEST BRANCH OF THE REFERENCE TREE
+    //       (or 0.01). That is a property of how finely the tree is resolved, not of this read, its quality, or its
+    //       damage; it was standing in for a sequencing error rate.
+    //   (2) detail.logLikelihood was then added. That value came from analyse_GAM, where the damage term always summed to
+    //       exactly 1 (log = 0), so the damage profile never influenced the result.
+    //   Both are replaced by the sum over bs above, which contains sequencing error and damage in the right order.
+    //   The branch_len argument is kept so the callers do not change, but it is no longer used.
+    // =================================================================================================================
     inline double computeBaseLogLike(const AlignmentInfo* read, RunTreeProportionParams &params, const int basevec, const int base, const string &pathName, const double t, const double branch_len)
     {
         // Store the repeated map lookup in a reference
@@ -275,16 +318,22 @@ public:
             }
         } // end filling probability matrix.
 
-        double log_lik_marg = -std::numeric_limits<double>::infinity();
-        for (int bpd = 0; bpd < 4; bpd++) {
-            if ("ACGT"[bpd] == readb) {
-                log_lik_marg = oplusInitnatl(log_lik_marg, (log(probBaseHKY[bpd])  + log((1 -branch_len) ))); //+ log((1- (branch_len*0.1)) )
-                
-            } else {
-                log_lik_marg = oplusInitnatl(log_lik_marg, (log(probBaseHKY[bpd])  + log((branch_len/3)))); //+ log(((branch_len*0.1)/3))
-                
-            }
+        // [FIX 5] sum over the post-mutation base bs of  P_HKY(bs | ref, t) * P(read | bs)  (see the explanation above)
+        // OLD: double log_lik_marg = -std::numeric_limits<double>::infinity();
+        // OLD: for (int bpd = 0; bpd < 4; bpd++) {
+        // OLD: if ("ACGT"[bpd] == readb) {
+        // OLD: log_lik_marg = oplusInitnatl(log_lik_marg, (log(probBaseHKY[bpd])  + log((1 -branch_len) ))); //+ log((1- (branch_len*0.1)) )
+        // OLD:
+        // OLD: } else {
+        // OLD: log_lik_marg = oplusInitnatl(log_lik_marg, (log(probBaseHKY[bpd])  + log((branch_len/3)))); //+ log(((branch_len*0.1)/3))
+        // OLD:
+        // OLD: }
+        // OLD: }
+        double prob_total = 0.0;
+        for (int bs = 0; bs < 4; bs++) {
+            prob_total += probBaseHKY[bs] * detail.damageSeqErrProb[bs];
         }
+        double log_lik_marg = log(prob_total);
         if (log_lik_marg > 1e-8){
             log_lik_marg = log(0.999999999);
         }
@@ -307,7 +356,9 @@ public:
         cerr << setprecision(15) << "detail map log like " << detail.logLikelihood << endl;
         //if (readb != refb){throw std::runtime_error("Mismatch ");}
 #endif
-        log_lik_marg = log_lik_marg + detail.logLikelihood;
+        // [FIX 5] the precomputed scalar (detail.logLikelihood) is NOT added any more: the damage and sequencing-error evidence
+        // is already inside prob_total above, adding it again would count it twice.
+        // OLD: log_lik_marg = log_lik_marg + detail.logLikelihood;
         if (isnan(log_lik_marg) || isinf(log_lik_marg) || log_lik_marg > 1e-8){
             cerr << setprecision(15) << "log_lik_marg:" << log_lik_marg << " p=" << exp(log_lik_marg) << endl;
             cerr << setprecision(15) << "detail map log like " << detail.logLikelihood << endl;
@@ -316,42 +367,21 @@ public:
         return log_lik_marg;
     }
 
-    // TrailMix-specific overload of computeBaseLogLike (Trailmix_struct-driven).
-  inline const double computeBaseLogLike(shared_ptr<Trailmix_struct>& dta, const AlignmentInfo* read, RunTreeProportionParams &params, const int basevec, \
-                                   const int base, const string &pathName, const double t, double branch_len, bool cont_mode)
+    // TrailMix sampler: per-column likelihood of a regular column on a supported path (Figure 2 of the TrailMix manuscript:
+    // mutation (HKY, function of branch time t) -> deamination -> sequencing error, marginalized over the post-mutation
+    // base b_s):  P(readBase | refBase, t) = sum_bs P_HKY(bs | refBase, t) * P(readBase | bs).
+    // damageSeqErr = P(readBase | bs) of the column's class (endogenous or modern damage). The HKY expressions, their
+    // order, clamps and checks are those of the former computeBaseLogLike(dta, read, ...) overload; special columns
+    // (N / soft clip / gap) return their precomputed constant as before. Used as the reference implementation; the chain
+    // uses the per-iteration tables of TMKernel (same expressions, bit-identical).
+  inline double computeBaseLogLikeTM(RunTreeProportionParams &params, const tmpc::Base &b, const double *damageSeqErr, const double t)
     {
-
-        const auto &detail = read->detailMap.at(pathName).at(basevec).at(base);
+        if (b.special) return b.sup;
 
         const double purinfreq = params.freqs['R'];
         const double pyrinfreq = params.freqs['Y'];
         const double mu = params.freqs['M'];
-        const double obaseFreq = params.freqs[detail.readBase];
-        const char refb = detail.referenceBase;
-        const char readb = detail.readBase;
-
-        if (readb == 'S' || refb == 'S' || readb == 'N' || refb == 'N' || readb == '-' || refb == '-'){return 1e-9;}
-
-#ifdef DEBUGPAIN3  // Debugging block start
-        cerr << "Debugging Information START" << endl;
-
-        cerr << "Input Variables:" << endl;
-        cerr << "basevec: " << basevec << endl;
-        cerr << "base: " << base << endl;
-        cerr << "pathName: " << pathName << endl;
-        cerr << setprecision(14)<< "t: " << t << endl;
-        cerr << setprecision(14)<< "branch_len: " << branch_len << endl;
-
-        cerr << "Intermediate Variables:" << endl;
-        cerr<< setprecision(14) << "purinfreq: " << purinfreq << endl;
-        cerr<< setprecision(14) << "pyrinfreq: " << pyrinfreq << endl;
-        cerr<< setprecision(14) << "mu: " << mu << endl;
-        cerr << setprecision(14)<< "obaseFreq: " << obaseFreq << endl;
-        cerr << setprecision(14)<< "refb: " << refb << endl;
-        cerr << setprecision(14)<< "readb: " << readb << endl;
-
-#endif
-        
+        const char refb = b.refc < 4 ? "ACGT"[b.refc] : 'N';   // any non-ACGT reference base gives the same four terms
 
         double probBaseHKY[4];
         for (int bpd = 0; bpd < 4; bpd++) {
@@ -466,16 +496,17 @@ public:
             }
         } // end filling probability matrix.
 
-        double log_lik_marg = -std::numeric_limits<double>::infinity();
-        for (int bpd = 0; bpd < 4; bpd++) {
-            if ("ACGT"[bpd] == readb) {
-                log_lik_marg = oplusInitnatl(log_lik_marg, (log(probBaseHKY[bpd])));
-                
-            } else {
-                log_lik_marg = oplusInitnatl(log_lik_marg, (log(probBaseHKY[bpd])));
-                
-            }
+        // Marginalize over the hidden post-mutation state b_s: weight each
+        // HKY transition probability P(bs | refb, t) (probBaseHKY[bs], just
+        // computed above) by the precomputed P(readb | bs) that already
+        // chains deamination then sequencing error, and sum. This replaces
+        // (not adds to) the precomputed per-base marginal -- it IS the full
+        // chain, not an alternative to it.
+        double prob_total = 0.0;
+        for (int bs = 0; bs < 4; bs++) {
+            prob_total += probBaseHKY[bs] * damageSeqErr[bs];
         }
+        double log_lik_marg = log(prob_total);
         if (log_lik_marg > 1e-8){
             log_lik_marg = log(0.999999999);
         }
@@ -487,7 +518,7 @@ public:
                 cerr << setprecision(15) << bpd << "\t" << probBaseHKY[bpd] << endl;
             }
             cerr << setprecision(15) << "log_lik_marg:" << log_lik_marg << " p=" << exp(log_lik_marg) << endl;
-            cerr << setprecision(15) << "detail map log like " << detail.logLikelihood << endl;
+            cerr << setprecision(15) << "detail map log like " << b.sup << endl;
             cerr << "UNUSUAL HKY" << endl;
             throw runtime_error("HKY loglikemarg is invalid.");
                                                                               }
@@ -498,23 +529,244 @@ public:
             cerr << setprecision(15) << bpd << "\t" << probBaseHKY[bpd] << endl;
         }
         cerr << setprecision(15) << "log_lik_marg:" << log_lik_marg << " p=" << exp(log_lik_marg) << endl;
-        cerr << setprecision(15) << "detail map log like " << detail.logLikelihood << endl;
+        cerr << setprecision(15) << "detail map log like " << b.sup << endl;
         //if (readb != refb){throw std::runtime_error("Mismatch ");}
 #endif
 
         if (isnan(log_lik_marg) || isinf(log_lik_marg) || log_lik_marg > 1e-8){
-            cerr << "cont mode? " << cont_mode << endl;
+            
             cerr << setprecision(15) << "log_lik_marg:" << log_lik_marg << " p=" << exp(log_lik_marg) << endl;
-            cerr << setprecision(15) << "detail map log like " << detail.logLikelihood << endl;
-            cerr << setprecision(15) << "detail map log like no damage " << detail.logLikelihoodNoDamage << endl;
+            cerr << setprecision(15) << "detail map log like " << b.sup << endl;
+            cerr << setprecision(15) << "detail map log like no damage " << b.sup << endl;
 
             throw runtime_error("HKY loglikemarg is invalid.");}
 
 //cerr << setprecision(15) << "log_lik_marg:" << log_lik_marg << " p=" << exp(log_lik_marg) << endl;
 
+        // NOTE on MAPQ / GenMap mappability: they are deliberately NOT added here. Adding log(P(correctly mapped)) + log(mappability)
+        // to every supported base (the old behavior, before the Figure-2 change) was tried again and breaks the placements: for a
+        // low-MAPQ read it sums to hundreds of log units over the read, which then hits the per-read clamp in
+        // MCMC::run_tree_proportion (log 1e-10) for EVERY path, so such reads carry no information (L2a1d + U6a6a became
+        // Neanderthal_Stajnia + Node6, mean logL -21.9k -> -63.9k). The manuscript describes a per-base mixture, not a product;
+        // see CLAUDE.md before changing this.
         return log_lik_marg;
     }
 
+
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Chain kernel tables (bit-identical to computeBaseLogLikeTM): for a branch time t, the HKY row P(bs | ref, t) of every
+    // reference class (A, C, G, T, other) is built ONCE with exactly the expressions, order and clamps of the per-column code
+    // (which rebuilt it for every column: 6 exp per column). A row whose old checks would have thrown keeps the message and
+    // throws when a column uses it, as before.
+    struct TMHky { double row[5][4]; const char *err[5]; };
+    inline void tmHkyTable(RunTreeProportionParams &params, const double t, TMHky &H) {
+        const double purinfreq = params.freqs['R'];
+        const double pyrinfreq = params.freqs['Y'];
+        const double mu = params.freqs['M'];
+        for (int rc = 0; rc < 5; ++rc) {
+        H.err[rc] = nullptr;
+        const char refb = rc < 4 ? "ACGT"[rc] : 'N';
+        double probBaseHKY[4];
+        for (int bpd = 0; bpd < 4; bpd++) {
+            probBaseHKY[bpd] = 0.0;
+        }
+
+        for (int bpo = 0; bpo < 4; bpo++) {
+            char rb = "ACGT"[bpo];
+            //cerr << "base " << rb << " iteration " << bpo << endl;
+            if (rb == refb) {
+                // no mutation
+                if (rb == 'A' || rb == 'G') {
+                    const double A = 1 + purinfreq * (kappa - 1);
+                    //cerr << "A "  << A << endl;
+                    const double jut1 = params.freqs[rb] + params.freqs[rb] * ((1 / purinfreq) - 1) * exp(-(mu * t));
+                    //cerr << "jut1 " << jut1 << endl;
+                    const double jut11 = ((purinfreq - params.freqs[rb]) / purinfreq) * exp(-(mu * t * A));
+                    //cerr << "jut11 " << jut11 << endl;
+                    probBaseHKY[bpo] = jut1 + jut11;
+                    if(probBaseHKY[bpo] < 1e-8){
+                        probBaseHKY[bpo] = 1e-8;
+                    }
+                    if (isnan(probBaseHKY[bpo]) || isinf(probBaseHKY[bpo])|| probBaseHKY[bpo] < 1e-8){
+                        if (!H.err[rc]) H.err[rc] = "HKY is invalid for log like A & G match";
+                    }
+
+                    
+
+                }
+                // case 2: we have a match but the base is a Pyrimidine
+                else if (rb == 'C' || rb == 'T') {
+                    const double A = 1 + pyrinfreq * (kappa - 1);
+                    //cerr << "A "  << A << endl;
+                    const double jut1 = params.freqs[rb] + params.freqs[rb] * ((1 / pyrinfreq) - 1) * exp(-(mu * t));
+                    //cerr << "jut1 " << jut1 << endl;
+                    const double jut11 = ((pyrinfreq - params.freqs[rb]) / pyrinfreq) * exp(-(mu * t * A));
+                    //cerr << "jut11 " << jut11 << endl;
+                    probBaseHKY[bpo] = jut1 + jut11;
+                    if(probBaseHKY[bpo] < 1e-8){
+                        probBaseHKY[bpo] = 1e-8;
+                    }
+                    if (isnan(probBaseHKY[bpo]) || isinf(probBaseHKY[bpo])|| probBaseHKY[bpo] < 1e-8){
+                        if (!H.err[rc]) H.err[rc] = "HKY is invalid for log like C & T match";
+                    }
+                    
+
+                }
+            } else {
+                // case 1: we have a mismatch and the base is a Purine
+                if ((rb == 'A' && refb == 'G') || (rb == 'G' && refb == 'A')) {
+                    const double A = 1 + purinfreq * (kappa - 1);
+                    //cerr << "A "  << A << endl;
+                    const double jut1 = params.freqs[rb] + params.freqs[rb] * ((1 / purinfreq) - 1) * exp(-(mu * t));
+                    //cerr << "jut1 " << jut1 << endl;
+                    const double jut11 = (params.freqs[rb] / purinfreq) * exp(-(mu * t * A));
+                    //cerr << "jut11 " << jut11 << endl;
+                    if(jut1 > jut11){
+                        probBaseHKY[bpo] = jut1 - jut11;
+                    }else{
+                        probBaseHKY[bpo] = jut11 - jut1;
+                    }
+                    if(probBaseHKY[bpo] < 1e-8){
+                        probBaseHKY[bpo] = 1e-8;
+                    }
+                    
+                    if (isnan(probBaseHKY[bpo]) || isinf(probBaseHKY[bpo])|| probBaseHKY[bpo] < 1e-8){
+                        if (!H.err[rc]) H.err[rc] = "HKY is invalid for log like C & T match.";
+                    }
+
+
+                    
+
+                }
+                // case 2: we have a mismatch and the base is a Pyrimidine
+                else if ((rb == 'C' && refb == 'T') || (rb == 'T' && refb == 'C')) {
+                    const double A = 1 + pyrinfreq * (kappa - 1);
+                    //cerr << "A "  << A << endl;
+                    const double jut1 = params.freqs[rb] + params.freqs[rb] * ((1 / pyrinfreq) - 1) * exp(-(mu * t));
+                    //cerr << "jut1 " << jut1 << endl;
+                    const double jut11 = (params.freqs[rb] / pyrinfreq) * exp(-(mu * t * A));
+                    //cerr << "jut11 " << jut11 << endl;
+                    if(jut1 > jut11){
+                        probBaseHKY[bpo] = jut1-jut11;
+                    }else{
+                        probBaseHKY[bpo] = jut11-jut1;
+                    }
+                    
+                    if(probBaseHKY[bpo] < 1e-8){
+                        probBaseHKY[bpo] = 1e-8;
+                    }
+                    if (isnan(probBaseHKY[bpo]) || isinf(probBaseHKY[bpo])|| probBaseHKY[bpo] < 1e-8){
+                        if (!H.err[rc]) H.err[rc] = "HKY is invalid for log like C & T mismatch.";
+                    }
+                    
+
+                } else {
+                    probBaseHKY[bpo] = params.freqs[rb] * (1 - exp(-(mu * t)));
+                    if(probBaseHKY[bpo] < 1e-8){
+                        probBaseHKY[bpo] = 1e-8;
+                    }
+
+                    if (isnan(probBaseHKY[bpo]) || isinf(probBaseHKY[bpo]) || probBaseHKY[bpo] < 1e-8){
+                        if (!H.err[rc]) H.err[rc] = "HKY loglikemarg is invalid.";
+                    }
+
+                }
+            }
+        } // end filling probability matrix.
+        for (int bs = 0; bs < 4; bs++) H.row[rc][bs] = probBaseHKY[bs];
+        }
+    }
+    // per regular column: the marginalization of computeBaseLogLikeTM with the row of the column's reference class
+    static inline double tmColumnLL(const TMHky &H, const tmpc::Base &x, const double *damageSeqErr) {
+        if (x.special) return x.sup;
+        if (H.err[x.refc]) { cerr << "HKY row invalid for reference class " << (int) x.refc << endl; throw runtime_error(H.err[x.refc]); }
+        const double *probBaseHKY = H.row[x.refc];
+        double prob_total = 0.0;
+        for (int bs = 0; bs < 4; bs++) {
+            prob_total += probBaseHKY[bs] * damageSeqErr[bs];
+        }
+        double log_lik_marg = log(prob_total);
+        if (log_lik_marg > 1e-8){
+            log_lik_marg = log(0.999999999);
+        }
+        if (isnan(log_lik_marg) || isinf(log_lik_marg) || log_lik_marg > 1e-8){
+            cerr << setprecision(15) << "log_lik_marg:" << log_lik_marg << " p=" << exp(log_lik_marg) << endl;
+            cerr << "UNUSUAL HKY" << endl;
+            throw runtime_error("HKY loglikemarg is invalid.");
+        }
+        return log_lik_marg;
+    }
+    // tmPathAdd with the per-iteration HKY table (the chain's hot loop)
+    inline void tmPathAddTab(double &acc, const tmpc::Model &M, const tmpc::Read &r, const uint64_t *bits, const TMHky &H, const bool is_ancient) {
+        if (!bits) return;
+        const std::array<double, 4> *tab = is_ancient ? M.dse.data() : M.dseND.data();
+        const tmpc::Base *bases = r.bases.data();
+        uint32_t b0 = 0;
+        for (size_t c = 0; c < r.chunkNode.size(); ++c) {
+            const uint32_t b1 = r.chunkEnd[c];
+            if (tmpc::Model::test(bits, r.chunkNode[c])) {
+                for (uint32_t b = b0; b < b1; ++b) {
+                    const tmpc::Base &x = bases[b];
+                    double mutationLogLikelihood = x.special ? x.sup : tmColumnLL(H, x, tab[x.cls].data());
+                    acc += mutationLogLikelihood;
+                }
+            } else {
+                for (uint32_t b = b0; b < b1; ++b) acc += bases[b].unsup;
+            }
+            b0 = b1;
+        }
+    }
+    // Per-source cache of the clamped per-read child/parent sums of the multi-source likelihood. In an iteration only one
+    // source moves (the others keep node and branch position unless the prune loop moves them), so their per-read sums are
+    // reused instead of recomputed: two entries per source (the current state's and the last proposal's), keyed by everything
+    // the sums depend on (precompute, node, branch position, damage flag). Values are those the full computation produces.
+    struct TMCacheEntry { const void *node = nullptr; uint64_t bpBits = 0; bool anc = false; bool valid = false; uint64_t stamp = 0; vector<double> rl, rlp; };
+    struct TMCache {
+        const void *model = nullptr; uint64_t uid = 0; const void *align = nullptr; size_t n = 0; std::array<double, 7> freq{};
+        vector<std::array<TMCacheEntry, 2>> src;
+        uint64_t clock = 0;
+        size_t hits = 0, misses = 0, evals = 0;
+    };
+    TMCache tmCache;
+    // "Missing key in detailMap" (a state's parent path is not in the precompute; only states outside the search space, which are
+    // rejected) used to be printed for every read at every such evaluation (engine logs of up to 2.6 GB). It is now printed once
+    // per path name per chain; the number of evaluations with a missing parent is in the [chain N] statistics line.
+    std::unordered_set<string> tmMissingReported;
+    unsigned long long tmMissingEvals = 0;
+
+    // Adds the columns of one read on one path to acc, column by column in alignment order (the order of the old loops over
+    // detailMap[path][chunk][column]): supported chunks (the chunk's graph node is on the path) -> computeBaseLogLikeTM,
+    // unsupported chunks -> the precomputed constant. bits = the path's membership (nullptr: no data for this path).
+    inline void tmPathAdd(double &acc, RunTreeProportionParams &params, const tmpc::Model &M, const tmpc::Read &r, const uint64_t *bits, const double t, const bool is_ancient) {
+        if (!bits) return;
+        const auto &tab = is_ancient ? M.dse : M.dseND;
+        uint32_t b0 = 0;
+        for (size_t c = 0; c < r.chunkNode.size(); ++c) {
+            const uint32_t b1 = r.chunkEnd[c];
+            if (tmpc::Model::test(bits, r.chunkNode[c])) {
+                for (uint32_t b = b0; b < b1; ++b) {
+                    const tmpc::Base &x = r.bases[b];
+                    double mutationLogLikelihood = computeBaseLogLikeTM(params, x, x.special ? nullptr : tab[x.cls].data(), t);
+                    acc += mutationLogLikelihood;
+                }
+            } else {
+                for (uint32_t b = b0; b < b1; ++b) acc += r.bases[b].unsup;
+            }
+            b0 = b1;
+        }
+    }
+    // the old detailMap had an entry for this name in this read (precomputed path, or inserted by an earlier lookup)
+    static bool tmPresent(const AlignmentInfo *read, int slot, const string &name) {
+        if (slot >= 0) return true;
+        for (const auto &s : read->tmInserted) if (s == name) return true;
+        return false;
+    }
+
+    // The sampler's likelihood of a state (the read loop of run_tree_proportion): logL and, if per_read != nullptr, every
+    // read's term. pruned = all sources and their parents are in the search space.
+    double eval_state_loglik(RunTreeProportionParams &params, MCMCiteration &state_t_1, const vector<string> &pathNames, const vector<string> &parentpathNames,
+                             bool pruned, shared_ptr<Trailmix_struct> &dta, vector<double> *per_read);
 
     double calculateLogWeightedAverage(double logValueChild, double weightChild, double logValueParent, double weightParent) {
 
@@ -619,8 +871,7 @@ void get_proposal_sd(double acceptanceRate, int currentIteration, int totalItera
 // TrailMix-specific overload of get_proposal_sd (takes proposal_sd/acceptance_rate as
 // explicit ref params rather than using the class member directly).
 inline void get_proposal_sd(double& proposal_sd_ref, double& acceptance_rate, int current_iteration, int total_iterations, int burn_in) {
-    std::random_device rd;
-    std::mt19937 gen(rd());
+    std::mt19937 gen(mcmc_entropy_draw());
 
     std::uniform_int_distribution<> range_choice(0,5);
     int choice = range_choice(gen);
@@ -683,8 +934,7 @@ std::pair<std::vector<double>, std::vector<double>> generateThetaVecAndMaxBranch
 
 // Generate a vector of random numbers
 std::vector<double> generateRandomNumbers(int size) {
-    std::random_device rd;
-    std::mt19937 gen(rd());
+    std::mt19937 gen(mcmc_entropy_draw());
     std::uniform_real_distribution<> dis(0.0, 1.0);
 
     std::vector<double> random_numbers(size);

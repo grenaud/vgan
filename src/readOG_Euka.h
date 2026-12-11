@@ -1,3 +1,4 @@
+#include "dbcheck.h"
 #pragma once
 #include <gbwtgraph/gbwtgraph.h>
 #include <gbwt/metadata.h>
@@ -28,6 +29,7 @@ using namespace google::protobuf;
 
 tuple<vector<NodeInfo *>, int, bdsg::HashGraph,vector<vector<bool>>, vector<string>> Euka::readPathHandleGraph (string & ogfilename, int n_threads, string &gbtwfilename, string &db_prefix,  vector<Clade *> * & clade_vec) {
 
+    require_database_files({ogfilename, gbtwfilename}, "euka/soibean/assembly", "Check the database folder and the prefix given with --dbprefix (the files are <prefix>.og and <prefix>.gbwt).");
     bdsg::HashGraph graph;
     graph.deserialize(ogfilename);
     const int minid = graph.min_node_id();

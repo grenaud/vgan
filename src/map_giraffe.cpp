@@ -1,4 +1,5 @@
 #include "HaploCart.h"
+#include "giraffe_cache.h"
 #include <random>
 
 //https://stackoverflow.com/questions/71890603/how-do-i-redirect-stderr-to-dev-null-in-c
@@ -70,8 +71,7 @@ if (fastq1filename != "" && fastq2filename != "")
         arguments.emplace_back(getFullPath(graph_dir_path + "graph.giraffe.gbz"));
         arguments.emplace_back("-d");
         arguments.emplace_back(getFullPath(graph_dir_path + "graph.dist"));
-        arguments.emplace_back("-m");
-        arguments.emplace_back(minimizer_to_use);
+        add_giraffe_minimizer_args(arguments, getFullPath(graph_dir_path + "graph.giraffe.gbz"), minimizer_to_use);
         arguments.emplace_back("-b");
         arguments.emplace_back("fast");
         char** argvtopass = new char*[arguments.size()];
@@ -99,8 +99,7 @@ else if (fastq1filename != "" && fastq2filename == "")
                arguments.emplace_back(getFullPath(graph_dir_path + "graph.giraffe.gbz"));
                arguments.emplace_back("-d");
                arguments.emplace_back(getFullPath(graph_dir_path + "graph.dist"));
-               arguments.emplace_back("-m");
-               arguments.emplace_back(minimizer_to_use);
+               add_giraffe_minimizer_args(arguments, getFullPath(graph_dir_path + "graph.giraffe.gbz"), minimizer_to_use);
                arguments.emplace_back("-b");
                arguments.emplace_back("fast");
 
@@ -136,8 +135,7 @@ else if (fastaseq != ""){
     arguments.emplace_back(getFullPath(graph_dir_path + "graph.giraffe.gbz"));
     arguments.emplace_back("-d");
     arguments.emplace_back(getFullPath(graph_dir_path + "graph.dist"));
-    arguments.emplace_back("-m");
-    arguments.emplace_back(minimizer_to_use);
+    add_giraffe_minimizer_args(arguments, getFullPath(graph_dir_path + "graph.giraffe.gbz"), minimizer_to_use);
     arguments.emplace_back("-b");
     arguments.emplace_back("fast");
 

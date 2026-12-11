@@ -1,3 +1,4 @@
+#include "dbcheck.h"
 #include "gam2prof.h"
 #include "bdsg/hash_graph.hpp"
 #include "Trailmix_struct.h"
@@ -71,7 +72,7 @@ const int Gam2prof::run(int argc, char *argv[], const string &cwdProg){
     // Deserialize handlegraph
     bdsg::HashGraph graph;
 
-
+    require_database_files({ogfilename}, "vgan", "Check the graph file name.");
     graph.deserialize(ogfilename);
     
 

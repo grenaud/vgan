@@ -1,4 +1,5 @@
 #include "Euka.h"
+#include "giraffe_cache.h"
 #include "index_registry.hpp"
 #include <random>
 
@@ -64,8 +65,7 @@ void Euka::map_giraffe(string fastq1filename, string fastq2filename, const int n
 	    arguments.emplace_back(prefix + ".giraffe.gbz");
 	    arguments.emplace_back("-d");
 	    arguments.emplace_back(prefix + ".dist");
-	    arguments.emplace_back("-m");
-	    arguments.emplace_back(minimizer_to_use);
+	    add_giraffe_minimizer_args(arguments, prefix + ".giraffe.gbz", minimizer_to_use);
 	    char** argvtopass = new char*[arguments.size()];
 	    for (int i=0;i<arguments.size();i++) {
 		argvtopass[i] = const_cast<char*>(arguments[i].c_str());
@@ -87,8 +87,7 @@ void Euka::map_giraffe(string fastq1filename, string fastq2filename, const int n
 	    arguments.emplace_back(prefix + ".giraffe.gbz");
 	    arguments.emplace_back("-d");
 	    arguments.emplace_back(prefix + ".dist");
-	    arguments.emplace_back("-m");
-	    arguments.emplace_back(minimizer_to_use);
+	    add_giraffe_minimizer_args(arguments, prefix + ".giraffe.gbz", minimizer_to_use);
 
 	    if (interleaved) {
 		arguments.emplace_back("-i");
