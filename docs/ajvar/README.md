@@ -20,6 +20,15 @@ vgan ajvar -fq1 reads.fq.gz -o sample -t 8 --seed 7             # reproducible r
 ```
 
 Default database: `share/vgan/ajvardb/` (ajvardb, the hominin mtDNA pangenome, 12 850 haplotypes; see its README). `--ajvardb DIR/` selects another.
+Download it ([Google Drive](https://drive.google.com/file/d/1RC3QkvP1bDIRLZNNTLEHqsZlI5vuWUSp/view?usp=sharing), 562 MB, unpacks into `ajvardb/`, 1.7 GB;
+or `make ajvarfiles` in `src/`):
+
+```
+cd $HOME/share/vgan
+curl -L -o ajvarfiles.tar.gz "https://drive.usercontent.google.com/download?id=1RC3QkvP1bDIRLZNNTLEHqsZlI5vuWUSp&export=download&confirm=t"
+tar -xzf ajvarfiles.tar.gz && rm ajvarfiles.tar.gz
+ls ajvardb
+```
 
 ## What it does
 

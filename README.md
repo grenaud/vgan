@@ -94,10 +94,11 @@ There is no Ubuntu PPA for vgan. Its build needs the vg library stack, which is 
 
 ### Database files
 
-The database files are hosted on Google Drive as `.tar.gz` archives. Each archive unpacks into one folder named like the archive. That folder belongs in `$HOME/share/vgan/`, or anywhere else if you point the subcommand to it with `--euka_dir`, `--hc-files`, `--soibean_dir` or `--tm-files`.
+The database files are hosted on Google Drive as `.tar.gz` archives. Each archive unpacks into one folder named like the archive (except `ajvarfiles.tar.gz`, which unpacks into `ajvardb/`, the folder name ajvar uses by default). That folder belongs in `$HOME/share/vgan/`, or anywhere else if you point the subcommand to it with `--euka_dir`, `--hc-files`, `--soibean_dir`, `--tm-files` or `--ajvardb`.
 
 | Archive | Size | Used by | Link |
 |---|---|---|---|
+| `ajvarfiles.tar.gz` | 562 MB | [ajvar](docs/ajvar/README.md) (ajvardb, the hominin mtDNA pangenome; unpacks into `ajvardb/`, 1.7 GB) | [download](https://drive.google.com/file/d/1RC3QkvP1bDIRLZNNTLEHqsZlI5vuWUSp/view?usp=sharing) |
 | `euka_dir.tar.gz` | 1.3 GB | [euka](#euka) | [download](https://drive.google.com/file/d/1cHDZujMQaMiJxZHhSD56BqlziJWthhPk/view?usp=sharing) |
 | `hcfiles.tar.gz` | 91 MB | [HaploCart](#haplocart) | [download](https://drive.google.com/file/d/1gPue0IKdEz3UpY2KMbAHnXZXKvEcCdmQ/view?usp=sharing) |
 | `soibean_dir.tar.gz` | 459 MB | [soibean](#soibean) | [download](https://drive.google.com/file/d/1Hzjs4Bc8V71OYp8vY7waI2Q2x4vi8fSP/view?usp=sharing) |
@@ -114,7 +115,7 @@ ls tmfiles
 
 You can also download in a browser from the links in the table, and `gdown [file id]` (`pip install gdown`) works as well. The `.tar.gz` can be deleted after unpacking. If `tar` says `not in gzip format`, Google returned a web page instead of the file (the file has been downloaded too often in the last 24 hours, or it is not shared): download it in a browser and copy it over, or use `gdown`.
 
-**Disk space.** Unpacked, the folders take 8.9 GB (`euka_dir`, 6.9 GB of it is the distance index), 0.3 GB (`hcfiles`), 1.5 GB (`soibean_dir`) and 13 MB (`tmfiles`); the archives are smaller. Leave room for the archive as well, until you delete it. While it runs, TrailMix writes temporary files (the mapped reads as a GAM stream and RPVG's raw output) into a folder next to its results, `<output prefix>tmp_XXXXXXX/`; it is removed when the run finishes, so leave room for it on the file system of your output folder.
+**Disk space.** Unpacked, the folders take 8.9 GB (`euka_dir`, 6.9 GB of it is the distance index), 0.3 GB (`hcfiles`), 1.5 GB (`soibean_dir`), 13 MB (`tmfiles`) and 1.7 GB (`ajvardb`); the archives are smaller. Leave room for the archive as well, until you delete it. While it runs, TrailMix writes temporary files (the mapped reads as a GAM stream and RPVG's raw output) into a folder next to its results, `<output prefix>tmp_XXXXXXX/`; it is removed when the run finishes, so leave room for it on the file system of your output folder.
 
 **Permissions.** Unpack the databases into a folder that you own and can write to. Two things need write access, and a read-only copy fails without a helpful message:
 * TrailMix opens the distance index of its database (`graph.dist`) for writing, although it does not change the contents. Without write permission on that file the mapper stops with a bare `Permission denied` and TrailMix reports `no reads found in GAM file`. Euka has the same requirement for `euka_db.dist`.

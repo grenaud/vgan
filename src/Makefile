@@ -94,6 +94,7 @@ autocomp:
 #.NOTPARALLEL: hcfiles libgab
 
 # The database files are .tar.gz archives on Google Drive; each unpacks into a folder of the same name in ../share/vgan/
+# (ajvarfiles.tar.gz unpacks into ajvardb/, ajvar's default folder)
 GDRIVE = https://drive.usercontent.google.com/download
 
 hcfiles hcfilesmade:
@@ -103,6 +104,10 @@ hcfiles hcfilesmade:
 eukafiles eukafilesmade:
 	wget -O ../share/vgan/euka_dir.tar.gz "${GDRIVE}?id=1cHDZujMQaMiJxZHhSD56BqlziJWthhPk&export=download&confirm=t" && \
 	tar -xzf ../share/vgan/euka_dir.tar.gz -C ../share/vgan/ && rm -f ../share/vgan/euka_dir.tar.gz && touch eukafilesmade
+
+ajvarfiles ajvarfilesmade:
+	wget -O ../share/vgan/ajvarfiles.tar.gz "${GDRIVE}?id=1RC3QkvP1bDIRLZNNTLEHqsZlI5vuWUSp&export=download&confirm=t" && \
+	tar -xzf ../share/vgan/ajvarfiles.tar.gz -C ../share/vgan/ && rm -f ../share/vgan/ajvarfiles.tar.gz && touch ajvarfilesmade
 
 soibeanfiles soibeanfilesmade:
 	rm -rf ../share/vgan/soibean_dir/tree_dir
