@@ -40,13 +40,17 @@ CXXFLAGS =  -fopenmp -fconcepts -Wno-unused-variable -Wno-char-subscripts -Wno-r
 # -static -static-libstdc++ -static-libgcc (no -Bstatic/-Bdynamic markers, no rpath/-rdynamic).
 # All needed static archives are present (vg provides libcairo.a/libpixman-1.a; system provides
 # the rest incl. libc.a, libbrotli*.a, libboost_program_options.a).
+# OpenSSL 3.5+ (Ubuntu 26.04) builds libcrypto.a against libjitterentropy, so a static link needs it right after
+# -lcrypto (libjitterentropy3-dev ships libjitterentropy.a). Older OpenSSL does not need it, so only add it when present.
+JITTERENTROPY = $(shell f=`$(CXX) -print-file-name=libjitterentropy.a`; [ -f "$$f" ] && echo -ljitterentropy)
+
 FLAGS_STATIC = ${FLAGS_DYNAMIC_OBJS} \
                -static -static-libstdc++ -static-libgcc -L../dep/vg/lib -fopenmp \
                -L../dep/rpvg/lib -lrpvg \
                ../dep/vg/lib/libvg.a \
                -lvcflib -lwfa2 -ltabixpp -lgssw -lssw -lsublinearLS -lncurses -lgcsa2 -lgbwtgraph -lgbwt -lkff \
                -ldivsufsort -ldivsufsort64 -lraptor2 -lpinchesandcacti -l3edgeconnected -lsonlib -lstructures -lbdsg \
-               -lxg -lsdsl -lhandlegraph -lzstd -lcrypto -ldl -ldw -lelf -latomic "-lboost_program_options" -llzma -lbz2 \
+               -lxg -lsdsl -lhandlegraph -lzstd -lcrypto ${JITTERENTROPY} -ldl -ldw -lelf -latomic "-lboost_program_options" -llzma -lbz2 \
                -lvgio -lhts -ldeflate -lz -lbz2 -llzma -lprotobuf -ljansson \
                ../dep/vg/lib/libjemalloc.a \
                -lcairo -lfontconfig -lbz2 -lbrotlicommon -lexpat -lfreetype -lpng16 -lbrotlidec -lpixman-1 \
