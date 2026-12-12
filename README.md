@@ -42,7 +42,7 @@ The easiest way to run vgan is the static binary of a [release](https://github.c
 
 ```
 mkdir -p $HOME/bin
-curl -L -o $HOME/bin/vgan https://github.com/grenaud/vgan/releases/download/v4.0.3/vgan-linux-x86_64
+curl -L -o $HOME/bin/vgan https://github.com/grenaud/vgan/releases/download/v4.1.0/vgan-linux-x86_64
 chmod +x $HOME/bin/vgan
 ```
 
@@ -55,7 +55,7 @@ export PATH=$HOME/bin:$PATH
 vgan version
 ```
 
-This should print the version (`vgan v4.0.3`) and nothing else. If you get `Permission denied`, the `chmod` was skipped, or the folder is on a file system mounted `noexec` (use another folder, for example one in `/opt` or `/scratch`). `cannot execute binary file: Exec format error` means the machine is not x86_64. An output of a few bytes or an error that mentions HTML means the download did not follow the redirect.
+This should print the version (`vgan v4.1.0`) and nothing else. If you get `Permission denied`, the `chmod` was skipped, or the folder is on a file system mounted `noexec` (use another folder, for example one in `/opt` or `/scratch`). `cannot execute binary file: Exec format error` means the machine is not x86_64. An output of a few bytes or an error that mentions HTML means the download did not follow the redirect.
 
 **Step 3**: Create the vgan folder structure:
 
@@ -330,6 +330,25 @@ To make euka less strict in detecting taxa you can use the ```--maxBins``` flag.
 ```
 vgan euka -fq1 [FASTQ file] --maxBins 2
 ```
+
+#### More sensitive detection: `--detect adaptive` (recommended)
+
+Since v4.1.0, euka has a second detection rule. We recommend it when you want to detect more taxa, above all at low coverage:
+
+```
+vgan euka -fq1 [FASTQ file] --detect adaptive
+```
+
+The default stays `--detect classic`, the rule of vgan 4.0.3 and earlier, so that results of existing pipelines do not change. The classic rule asks that none of a taxon's informative bins be empty (`--maxBins 0`; a bin counts as empty if its coverage is below one read). That fails at low coverage, where even a real taxon leaves some bins without reads, and a fixed `--maxBins` that helps at low coverage lets false detections through at high coverage. The adaptive rule sets the allowance from the data:
+
+* a bin counts as empty only if no read touched it;
+* a taxon needs at least 5 reads (`--minFrag`) and at least 0.5% of all reads assigned in the sample (`--minRelAbund`);
+* the number of empty bins allowed is the larger of (a) the number of bins expected to stay empty by chance with that many reads, plus one, and (b) a term that falls with the total number of assigned reads in the sample (about 15 bins in a sample with 40 assigned reads, 9 with 400, 3 with 4,000);
+* a taxon is rejected if at least 75% of its coverage sits in one contiguous run of bins while at least 5 bins are empty (reads piled on one conserved region).
+
+It sets `--minFrag 5 --minBins 0 --entropy 0` unless you give them, and ignores `--maxBins`. The other parameters are listed by `vgan euka --help`.
+
+**How it was tested.** On the nine simulated datasets of the euka paper (cave, permafrost and human cave, each with three damage levels), subsampled to 0.1% to 10% of their reads (450 samples), the adaptive rule detected 74% of the taxa present, against 44% for the classic rule, with no false detection for either. The gain is largest at low depth: 32% against 4% at 0.1% of the reads, 83% against 38% at 1%, 96% against 85% at 10%. The rule was designed on these samples, so we also ran 1,560 samples simulated from genomes that are not in the database: there it detected 81% of the taxa against 38% for the classic rule, at the cost of 17 false detections (the classic rule made none); 12 of them are one group of the database, deer, musk deer, giraffes and pronghorn (Cervidae, Moschidae, Giraffidae, Antilocapridae). Check that group, and taxa with low-complexity genomes, before you trust them.
 
 ### euka filter options
 

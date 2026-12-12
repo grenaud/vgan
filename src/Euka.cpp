@@ -113,7 +113,8 @@ const string Euka::usage() const{
                   "\t\t"+""  +"" +"--entropy [double]"    +"\t\t"      +"Minimum entropy score for a bin to be considered (default: 1.17)"+"\n"+
                   "\t\t"+""  +"" +"--minBins [INT]"    +"\t\t"      +"Minimum number of bins with an entropy higher than the thresold (default: 6)"+"\n"+
                   "\t\t"+""  +"" +"--maxBins [INT]"    +"\t\t"      +"Maximum number of bins without coverage (default: 0)"+"\n"+
-                  "\t\t"+""  +"" +"--detect [STR]"    +"\t\t"      +"Detection rule: classic (vgan <= 4.0.1) or adaptive (default: classic)"+"\n"+
+                  "\t\t"+""  +"" +"--detect [STR]"    +"\t\t"      +"Detection rule: classic (the rule of vgan 4.0.3 and earlier) or adaptive (default: classic)"+"\n"+
+                  "\t\t\t\t\t"+"Recommended: --detect adaptive, to detect more taxa at low coverage (see the README)"+"\n"+
                   "\t\t\t\t\t"+"adaptive: a bin is empty only if no read touched it, and a group needs"+"\n"+
                   "\t\t\t\t\t"+"  reads >= minFrag and >= minRelAbund x all assigned reads (N),"+"\n"+
                   "\t\t\t\t\t"+"  empty bins <= max(emptyK*bins*exp(-emptyC*reads/bins)+emptySlack, depthA-depthB*log10(N/depthN0)),"+"\n"+

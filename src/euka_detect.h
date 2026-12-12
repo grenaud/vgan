@@ -1,7 +1,7 @@
 #pragma once
 // euka_detect.h -- the group detection rule of euka, in one place (used by readGAM_Euka.h and both output paths of Euka.cpp).
 //
-// classic  (vgan <= 4.0.1): a group is detected iff
+// classic  (vgan <= 4.0.3): a group is detected iff
 //     #(bins with entropy > E and int(coverage) == 0) <= maxBins,  #(bins with entropy > E) >= minBins,  reads >= minFrag.
 //   Bin coverage is in read equivalents (a read adds 1/#nodes of its path to every node it touches), so int(coverage) == 0
 //   also flags bins touched by part of a read; and a fixed maxBins cannot fit every sequencing depth: at low depth a true
