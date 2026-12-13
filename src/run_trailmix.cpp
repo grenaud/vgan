@@ -56,6 +56,13 @@ void Trailmix::run_mcmc(shared_ptr<Trailmix_struct>& dta) {
 
     initializeParams(params, dta);
 
+    if (dta->gamfilename != "") {
+        ifstream gam_check(dta->gamfilename);
+        if (!gam_check.good()) {
+            throw runtime_error("Cannot read the GAM input file " + dta->gamfilename + " (-g): it does not exist or is not readable");
+        }
+    }
+
     string first_fifo = dta->tmpdir + random_string(9);
     dta->fifo_A = first_fifo.c_str();
     mkfifo(dta->fifo_A, 0666);
@@ -69,6 +76,15 @@ void Trailmix::run_mcmc(shared_ptr<Trailmix_struct>& dta) {
     if (dta->pid1 == 0) {
         if (dta->gamfilename == "") {
             Trailmix::map_giraffe("", dta);
+        } else {
+            // GAM input: nothing to map, but readGAM() below reads from fifo_A and blocks
+            // until a writer opens it, so pass the file through the pipe.
+            ifstream gam_in(dta->gamfilename, ios::binary);
+            ofstream gam_fifo(dta->fifo_A, ios::binary);
+            char buf[1 << 16];
+            while (gam_in.read(buf, sizeof(buf)) || gam_in.gcount() > 0) {
+                gam_fifo.write(buf, gam_in.gcount());
+            }
         }
         exit(0);
     }

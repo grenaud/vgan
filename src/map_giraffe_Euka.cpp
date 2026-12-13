@@ -1,4 +1,5 @@
 #include "Euka.h"
+#include "giraffe_cache.h"
 #include "index_registry.hpp"
 #include <random>
 #include <filesystem>
@@ -135,8 +136,8 @@ void Euka::map_giraffe(string fastq1filename, string fastq2filename, const int n
 	    arguments.emplace_back(prefix + ".giraffe.gbz");
 	    arguments.emplace_back("-d");
 	    arguments.emplace_back(prefix + ".dist");
-	    arguments.emplace_back("-m");
-	    arguments.emplace_back(minimizer_to_use);
+	    // the stale shortread caches were removed above, so this passes minimizer_to_use (keelime -M .sen/.rec)
+	    add_giraffe_minimizer_args(arguments, prefix + ".giraffe.gbz", minimizer_to_use);
 	    arguments.emplace_back("-t");
 	    arguments.emplace_back(n_threads_str);
 	    char** argvtopass = new char*[arguments.size()];
@@ -161,8 +162,8 @@ void Euka::map_giraffe(string fastq1filename, string fastq2filename, const int n
 	    arguments.emplace_back(prefix + ".giraffe.gbz");
 	    arguments.emplace_back("-d");
 	    arguments.emplace_back(prefix + ".dist");
-	    arguments.emplace_back("-m");
-	    arguments.emplace_back(minimizer_to_use);
+	    // the stale shortread caches were removed above, so this passes minimizer_to_use (keelime -M .sen/.rec)
+	    add_giraffe_minimizer_args(arguments, prefix + ".giraffe.gbz", minimizer_to_use);
 	    arguments.emplace_back("-t");
 	    arguments.emplace_back(n_threads_str);
 
