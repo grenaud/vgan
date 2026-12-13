@@ -2,12 +2,15 @@
 #include "soibean.h"
 #include <omp.h>
 #include <sys/wait.h>
+#include <signal.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <cerrno>
 #include <cstring>
 #include <cctype>
 #include <unordered_set>
 #include <limits>
+#include <cmath>
 #include <vg/io/stream.hpp>
 #include <vg/io/vpkg.hpp>
 #include <vg/vg.pb.h>
@@ -99,10 +102,16 @@ string assembly::usage() const {
         "  -uR [true|false]            Unknown reference sequence: no N bridges over uncovered bases/ unknown node IDs; contigs are separated by a single N (default: false; '-uR' alone means true)\n"+
         "  -uC [true|false]            Add all assembled contigs to the consensus fasta without a nodeID assignment (default: false; '-uC' alone means true).\n"+
         "  -mM [true|false]            Experimental: also join reads sharing a graph depth (not only a node ID) (default: false)\n"+
+        "  --min-len [INT]             Ignore reads shorter than this (default: 26)\n"+
+        "  --min-mapq [INT]            Ignore alignments with a lower mapping quality (default: 0)\n"+
+        "  --min-identity [FLOAT]      Ignore alignments with identity <= this (default: 0)\n"+
        
         "Damage options:"+"\n"+
         "  --deam5p [.prof]            5p deamination frequency for eukaryotic species (default: no damage)"+"\n"+
         "  --deam3p [.prof]            3p deamination frequency for eukaryotic species (default: no damage)"+"\n"+
+        "                              With damage profiles, consensus columns are called from damage-aware counts (each read\n"+
+        "                              base weighted by its damage-corrected likelihood) and the read-end window used for\n"+
+        "                              damage-tolerant overlaps is taken from the profiles.\n"+
         "\n"+
         "Outputs (PREFIX = -o):\n"+
         "  PREFIXContig.fa.gz          Assembled contigs\n"+
@@ -440,67 +449,31 @@ bool assembly::basesMatch(char a, char b, double& mismatch_penalty) {
 
 
 bool assembly::isRYMatch(char a, char b) {
-    if (a == b) return true;
-
-    // Define matching groups
-    std::string Rs = "AGag";
-    std::string Ys = "CTct";
-
-    if ((Rs.find(a) != std::string::npos && Rs.find(b) != std::string::npos) ||
-        (Ys.find(a) != std::string::npos && Ys.find(b) != std::string::npos)) {
-        return true;
-    }
-
-    // Allow matching if either character is a '-'
-    if (a == '-' || b == '-') {
-        return true;
-    }
-
-    return false;
+    // Same rule as before (equal, both purines A/G, both pyrimidines C/T, either is '-'), without building two
+    // std::strings per call: this check runs for every column of every contig pair in removeSubsetContigs, which
+    // was the most expensive step of a run.
+    return isRYMatchC(a, b);
 }
 
 
 void assembly::convertToRYmerSpace(std::vector<frags>& reads) {
+    // The first and last damageWindow_ bases of every read become R/Y (the window was fixed at 5).
+    const size_t W = static_cast<size_t>(damageWindow_);
+    auto toRY = [](char base) -> char {
+        if (base == 'a' || base == 'A' || base == 'g' || base == 'G') return 'R';
+        if (base == 'c' || base == 'C' || base == 't' || base == 'T') return 'Y';
+        return base; // non-standard bases are kept
+    };
     for (auto& read : reads) {
         const std::string& original = read.sequence;
-        
-        // If the sequence is shorter than 10 bases, skip conversion
-        if (original.length() < 10) {
-            read.rymer_sequence = original; // Assign original sequence without modification
-            continue; // Skip to the next read
+        if (original.length() < 2 * W) { // too short for two windows: unchanged
+            read.rymer_sequence = original;
+            continue;
         }
-
-        std::string rymer_sequence;
-
-        // Convert the first 5 bases
-        size_t prefix_length = std::min(size_t(5), original.length());
-        for (size_t i = 0; i < prefix_length; ++i) {
-            char base = original[i];
-            if (base == 'a' || base == 'A' || base == 'g' || base == 'G') {
-                rymer_sequence += 'R';
-            } else if (base == 'c' || base == 'C' || base == 't' || base == 'T') {
-                rymer_sequence += 'Y';
-            } else {
-                rymer_sequence += base;  // Non-standard bases are added as is
-            }
-        }
-
-        // Copy the middle section unchanged
-        rymer_sequence += original.substr(5, original.length() - 10);
-
-        // Convert the last 5 bases
-        for (size_t i = original.length() - 5; i < original.length(); ++i) {
-            char base = original[i];
-            if (base == 'a' || base == 'A' || base == 'g' || base == 'G') {
-                rymer_sequence += 'R';
-            } else if (base == 'c' || base == 'C' || base == 't' || base == 'T') {
-                rymer_sequence += 'Y';
-            } else {
-                rymer_sequence += base;  // Non-standard bases are added as is
-            }
-        }
-
-        read.rymer_sequence = rymer_sequence;
+        std::string ry = original;
+        for (size_t i = 0; i < W; ++i) ry[i] = toRY(original[i]);
+        for (size_t i = original.length() - W; i < original.length(); ++i) ry[i] = toRY(original[i]);
+        read.rymer_sequence = std::move(ry);
     }
 }
 
@@ -539,32 +512,6 @@ double assembly::calculate_match_score(char a, char b) {
 
 
 
-int assembly::calculateMinOverlapLength(int numberOfReads, int averNumber) {
-    int minOverlap = 2;
-    int maxOverlap = 8;
-
-    if (numberOfReads <= 1) {
-        //std::cerr << "Number of reads is 1 or less. Returning minOverlap: " << minOverlap << std::endl;
-        return minOverlap;
-    }
-
-    // Base overlap is the minimum overlap
-    int baseOverlap = minOverlap;
-    
-
-    int increment = averNumber > 0 ? (maxOverlap - minOverlap) / averNumber : 0;
-    if (increment < 1){
-        increment = 1;
-    }
-    int proposedOverlap = baseOverlap + (numberOfReads - 1) * increment;
-    int finalOverlap = std::max(minOverlap, std::min(proposedOverlap, maxOverlap));
-
-    //std::cerr << "Returning finalOverlap: " << finalOverlap << std::endl;
-
-    return finalOverlap;
-}
-
-
 std::string assembly::merge_sequences(const std::string& a, const std::string& b, int overlap_length) {
         return a + b.substr(overlap_length);
     return a;  
@@ -573,92 +520,62 @@ std::string assembly::merge_sequences(const std::string& a, const std::string& b
 
 
 OverlapResult assembly::get_overlap_length_and_score(const std::string& a, const std::string& b, int min_overlap_length, int min_score) {
-    int a_length = a.size();
-    int b_length = b.size();
-    OverlapResult best_overlap = {0, 0.0, ""}; // To store the best overlap found
-#ifdef DEBUGASS3
-    std::cerr << "Finding overlap between sequences:\n";
-    std::cerr << "Sequence A: " << a << "\n";
-    std::cerr << "Sequence B: " << b << "\n";
-    std::cerr << "Minimum overlap length: " << min_overlap_length << "\n";
-#endif
+    // Best overlap of a suffix of `a` with a prefix of `b`: the longest one whose score reaches min_score, ties
+    // broken by the higher score, then the earlier start. Score per column = calculate_match_score minus the
+    // basesMatch mismatch penalty (unchanged; the two terms used to be computed in two passes). The result no
+    // longer carries a copy of `b` (it was never read).
+    //
+    // Speed (same result as the exhaustive scan): a column scores at most +3, so a start is abandoned as soon as
+    // score + 3 * (remaining columns) cannot beat the best score found so far (or min_score). When b fits inside
+    // a (a contig against a read), all starts 0..a-b have the full length |b|; the ones near the end of `a` are
+    // scored first, which usually gives a high bar that makes the scan of the rest cheap. This loop was ~85% of
+    // the run time for 100k reads.
+    const int A = static_cast<int>(a.size());
+    const int B = static_cast<int>(b.size());
+    OverlapResult best = {0, 0.0, ""};
+    if (min_overlap_length < 1) min_overlap_length = 1;
+    const double kMaxCol = 3.0;
 
-    // Iterate over possible starting points in sequence A
-    for (int start = 0; start <= a_length - min_overlap_length; ++start) {
-        int current_overlap_length = std::min(b_length, a_length - start);
-        double current_score = 0.0;
-        bool match = true;  // Assume a match unless proven otherwise
-        int mismatch_count = 0;  // Counter for mismatches
-#ifdef DEBUGASS3
-        std::cerr << "Checking overlap starting at position " << start << " with overlap length " << current_overlap_length << "\n";
-#endif
-        // Check if the entire current segment matches, allowing for up to three mismatches
-        for (int i = 0; i < current_overlap_length; ++i) {
-            char base_a = a[start + i];
-            char base_b = b[i];
-            double mismatch_penalty;
-
-            if (!basesMatch(base_a, base_b, mismatch_penalty)) {
-                mismatch_count += mismatch_penalty;
-                current_score -= mismatch_penalty;
-#ifdef DEBUGASS3
-                std::cerr << "Mismatch at A[" << start + i << "] = " << base_a << " and B[" << i << "] = " << base_b << " (Mismatch count: " << mismatch_count << ")\n";
-#endif
-                //if (mismatch_count > 3.0) {
-                //     match = false;
-                //     std::cerr << "Too many mismatches (" << mismatch_count << ") at position " << start + i << "\n";
-                //     break;
-                // }
-            } else {
-#ifdef DEBUGASS3
-                std::cerr << "Match at A[" << start + i << "] = " << base_a << " and B[" << i << "] = " << base_b << "\n";
-#endif
-            }
+    // Score of the overlap starting at `start` (length len), or NaN if it provably cannot satisfy `better`.
+    auto scoreAt = [&](int start, int len, double bar, bool allowEqual) -> double {
+        double score = 0.0;
+        for (int i = 0; i < len; ++i) {
+            const char ca = a[start + i], cb = b[i];
+            double pen;
+            if (!basesMatch(ca, cb, pen)) score -= pen;
+            score += calculate_match_score(ca, cb);
+            const double ub = score + kMaxCol * (len - i - 1);
+            if (ub < bar || (!allowEqual && ub == bar)) return std::numeric_limits<double>::quiet_NaN();
         }
+        return score;
+    };
 
-        // Only calculate score if a valid overlap with at most three mismatches was found
-        if (match) {
-#ifdef DEBUGASS3
-            std::cerr << "Valid overlap found with " << mismatch_count << " mismatches. Calculating score...\n";
-#endif
-            for (int i = 0; i < current_overlap_length; ++i) {
-                char base_a = a[start + i];
-                char base_b = b[i];
-                double score = calculate_match_score(base_a, base_b);
-                current_score += score;
-#ifdef DEBUGASS3
-                std::cerr << "Match score for A[" << start + i << "] = " << base_a << " and B[" << i << "] = " << base_b << " is " << score << "\n";
-#endif
-            }
-#ifdef DEBUGASS3
-            std::cerr << "Current overlap score: " << current_score << "\n";
-#endif
-            // Store the best overlap result if it meets the minimum score requirement
-            if (current_score >= min_score && current_overlap_length >= min_overlap_length) {
-                OverlapResult result = {current_overlap_length, current_score, b};
-
-                // Update the best overlap found
-                if (result.length > best_overlap.length || (result.length == best_overlap.length && result.score > best_overlap.score)) {
-                    best_overlap = result;
-#ifdef DEBUGASS3
-                    std::cerr << "Best overlap updated: Length=" << best_overlap.length << ", Score=" << best_overlap.score << "\n";
-                    std::cerr << "Best overlap sequences: " << a.substr(start, current_overlap_length) << " " << b.substr(0, current_overlap_length) << "\n";
-                    cerr << "Mismatch count " << mismatch_count << endl;
-#endif
-                }
-            }
-        } else {
-#ifdef DEBUGASS3
-            std::cerr << "No valid overlap found starting at position " << start << "\n";
-#endif
-        }
+    // 1. starts with the full length B (only if B <= A)
+    if (B <= A && B >= min_overlap_length) {
+        const int lastStart = A - B;
+        double bestScore = -std::numeric_limits<double>::infinity();
+        int bestStart = -1;
+        auto consider = [&](int st) {
+            // must reach min_score, and beat (or tie with an earlier start) the best so far
+            double bar = std::max<double>(min_score, bestScore);
+            const bool allowEqual = (bestStart < 0) ? true : (st < bestStart);
+            const double sc = scoreAt(st, B, bar, allowEqual);
+            if (std::isnan(sc) || sc < min_score) return;
+            if (bestStart < 0 || sc > bestScore || (sc == bestScore && st < bestStart)) { bestScore = sc; bestStart = st; }
+        };
+        const int nearEnd = std::max(0, lastStart - 2 * B);
+        for (int st = lastStart; st >= nearEnd; --st) consider(st);
+        for (int st = 0; st < nearEnd; ++st) consider(st);
+        if (bestStart >= 0) { best.length = B; best.score = bestScore; return best; }
     }
-#ifdef DEBUGASS3
-    // Print the best valid overlap
-    std::cerr << "Best overlap found: Length=" << best_overlap.length << ", Score=" << best_overlap.score << "\n";
-#endif
-    // Return the best overlap found or zero overlap and score if no suitable overlap is found
-    return best_overlap;
+    // 2. shorter overlaps, one start per length, in order of decreasing length: the first that reaches min_score
+    for (int start = std::max(0, A - B + 1); start <= A - min_overlap_length; ++start) {
+        const int len = std::min(B, A - start);
+        if (len < min_overlap_length) break;
+        const double sc = scoreAt(start, len, static_cast<double>(min_score), true);
+        if (!std::isnan(sc) && sc >= min_score) { best.length = len; best.score = sc; return best; }
+    }
+    return best;
 }
 
 
@@ -667,89 +584,81 @@ OverlapResult assembly::get_overlap_length_and_score(const std::string& a, const
 
 // Assume node_depths is a map from node ID to its depth from the start node
 std::pair<std::unordered_map<int, std::vector<int>>, int> assembly::initial_overlap(const std::vector<frags>& reads, const std::unordered_map<uint64_t, uint64_t>& node_depths) {
-    int n = reads.size();
-    std::vector<int> nodeDepths;
+    // Candidate partners of read i: every other read whose first node lies at depth [d_i, d_i + 10]. Same result as
+    // the old all-pairs loop (partners listed in index order), found by binary search on the reads sorted by depth.
+    const int n = reads.size();
     std::unordered_map<int, std::vector<int>> density_map;
-
     std::cerr << "Processing " << n << " reads." << std::endl;
 
-    // Convert node IDs to depths
+    std::vector<long> depth(n, -1);
+    std::vector<std::pair<long, int>> byDepth; // (depth, read index), known depths only
+    byDepth.reserve(n);
     for (int i = 0; i < n; ++i) {
-        int nodeID = reads[i].nodeIDs.front();  // Get the first node ID from each read
-        if (node_depths.find(nodeID) != node_depths.end()) {
-            nodeDepths.emplace_back(node_depths.at(nodeID));
-        } else {
-            nodeDepths.emplace_back(-1);  // Handle case where node ID is not in the depth map
-        }
+        auto it = node_depths.find(reads[i].nodeIDs.front());
+        if (it != node_depths.end()) { depth[i] = static_cast<long>(it->second); byDepth.push_back({depth[i], i}); }
     }
+    std::sort(byDepth.begin(), byDepth.end());
 
-    int inc = 0; // Initialize inc to avoid potential undefined behavior
-    for (int i = 0; i < n; i++) {
-        if (nodeDepths[i] == -1) continue;  // Skip if depth is not known
-
-        int current_depth = nodeDepths[i];
-        int max_depth = current_depth + 10;
+    long inc = 0;
+    for (int i = 0; i < n; ++i) {
+        if (depth[i] == -1) continue;
+        auto lo = std::lower_bound(byDepth.begin(), byDepth.end(), std::make_pair(depth[i], std::numeric_limits<int>::min()));
+        auto hi = std::upper_bound(byDepth.begin(), byDepth.end(), std::make_pair(depth[i] + 10, std::numeric_limits<int>::max()));
         std::vector<int> potOverlaps;
-
-        for (int j = 0; j < n; j++) {
-            if (nodeDepths[j] == -1 || j == i) continue;  // Skip if depth is not known or it's the same read
-
-            int target_depth = nodeDepths[j];
-            if (target_depth >= current_depth && target_depth <= max_depth) {
-                potOverlaps.emplace_back(j);
-                inc++;
-            }
-        }
-
-        density_map[i] = potOverlaps;
-        //std::cerr << "Read " << i << " has " << potOverlaps.size() << " potential overlaps." << std::endl;
+        potOverlaps.reserve(hi - lo);
+        for (auto it = lo; it != hi; ++it) if (it->second != i) potOverlaps.push_back(it->second);
+        std::sort(potOverlaps.begin(), potOverlaps.end());
+        inc += static_cast<long>(potOverlaps.size());
+        density_map[i] = std::move(potOverlaps);
     }
-
-    if (inc == 0) {
-        //std::cerr << "Warning: Increment value 'inc' is zero, potential division by zero." << std::endl;
-        inc = 1;  // Prevent division by zero
-    }
-
-    int avNoReads = inc / n;
+    if (inc == 0) inc = 1; // prevent division by zero
+    const int avNoReads = static_cast<int>(inc / n);
     std::cerr << "Average number of reads calculated: " << avNoReads << std::endl;
-
     return {density_map, avNoReads};
 }
 
 
 
-void assembly::find_overlaps(const std::vector<frags>& reads, int min_overlap_length, GraphAss& g, std::map<std::pair<int, int>, OverlapResult>& overlap_map, std::unordered_map<int, std::vector<int>> density_map, int min_score, int averNumber, int lenMin, bool specifiedDeam) {
-    
-    for (const auto& pair : density_map) {
-        for (int j : pair.second) {
-            //min_overlap_length = calculateMinOverlapLength(pair.second.size(), averNumber);
-			
-			
+void assembly::find_overlaps(const std::vector<frags>& reads, int min_overlap_length, GraphAss& g, std::map<std::pair<int, int>, OverlapResult>& overlap_map, const std::unordered_map<int, std::vector<int>>& density_map, int min_score, int averNumber, int lenMin, bool specifiedDeam, int n_threads) {
+    // Overlaps are computed in RY space when damage profiles were given, on plain bases otherwise. (Both used to be
+    // computed and the RY result thrown away without profiles.) The candidate pairs are scored in parallel; edges
+    // are then added in a fixed order, so the overlap graph does not depend on the thread count.
+    std::vector<int> keys;
+    keys.reserve(density_map.size());
+    for (const auto& kv : density_map) keys.push_back(kv.first);
+    std::sort(keys.begin(), keys.end());
 
-            // 4th argument is the minimum SCORE (-mS); it used to be lenMin (-mL), so -mS below -mL had no effect
-            OverlapResult results1 = get_overlap_length_and_score(reads[pair.first].rymer_sequence, reads[j].rymer_sequence, min_overlap_length, min_score);
-            OverlapResult results2 = get_overlap_length_and_score(reads[j].rymer_sequence, reads[pair.first].rymer_sequence, min_overlap_length, min_score);
-			
-			if(!specifiedDeam){
-                results1 = get_overlap_length_and_score(reads[pair.first].sequence, reads[j].sequence, min_overlap_length, min_score);
-                results2 = get_overlap_length_and_score(reads[j].sequence, reads[pair.first].sequence, min_overlap_length, min_score);
-			}
-
-            bool endOfFirstInSecond = std::find(reads[j].nodeIDs.begin(), reads[j].nodeIDs.end(), reads[pair.first].nodeIDs.back()) != reads[j].nodeIDs.end();
-            bool endOfSecondInFirst = std::find(reads[pair.first].nodeIDs.begin(), reads[pair.first].nodeIDs.end(), reads[j].nodeIDs.back()) != reads[pair.first].nodeIDs.end();
-
-            if (endOfFirstInSecond && results1.length >= min_overlap_length && results1.score >= min_score) {
-                g.add_edge(pair.first, j, results1.score);
-                overlap_map[{pair.first, j}] = results1;
+    struct Edge { int u, v; OverlapResult r; };
+    std::vector<std::vector<Edge>> perKey(keys.size());
+    #pragma omp parallel for schedule(dynamic, 64) num_threads(std::max(1, n_threads))
+    for (size_t k = 0; k < keys.size(); ++k) {
+        const int i = keys[k];
+        const auto& ri = reads[i];
+        const std::string& si = specifiedDeam ? ri.rymer_sequence : ri.sequence;
+        for (int j : density_map.at(i)) {
+            // a pair at equal depth is listed by both reads; score it once (from the smaller index)
+            if (j < i) { auto itj = density_map.find(j); if (itj != density_map.end() && std::binary_search(itj->second.begin(), itj->second.end(), i)) continue; }
+            const auto& rj = reads[j];
+            const std::string& sj = specifiedDeam ? rj.rymer_sequence : rj.sequence;
+            const bool endOfFirstInSecond = std::find(rj.nodeIDs.begin(), rj.nodeIDs.end(), ri.nodeIDs.back()) != rj.nodeIDs.end();
+            const bool endOfSecondInFirst = std::find(ri.nodeIDs.begin(), ri.nodeIDs.end(), rj.nodeIDs.back()) != ri.nodeIDs.end();
+            if (endOfFirstInSecond) {
+                // 4th argument is the minimum SCORE (-mS)
+                OverlapResult r1 = get_overlap_length_and_score(si, sj, min_overlap_length, min_score);
+                if (r1.length >= min_overlap_length && r1.score >= min_score) perKey[k].push_back({i, j, r1});
             }
-
-            if (endOfSecondInFirst && results2.length >= min_overlap_length && results2.score >= min_score) {
-                g.add_edge(j, pair.first, results2.score);
-                overlap_map[{j, pair.first}] = results2;
+            if (endOfSecondInFirst) {
+                OverlapResult r2 = get_overlap_length_and_score(sj, si, min_overlap_length, min_score);
+                if (r2.length >= min_overlap_length && r2.score >= min_score) perKey[k].push_back({j, i, r2});
             }
         }
     }
-
+    for (const auto& edges : perKey) {
+        for (const auto& e : edges) {
+            g.add_edge(e.u, e.v, e.r.score);
+            overlap_map[{e.u, e.v}] = e.r;
+        }
+    }
     std::cerr << "Completed finding overlaps." << std::endl;
 }
 
@@ -783,11 +692,29 @@ std::vector<int> assembly::sortOverlapsByScore(int vertex, const GraphAss& graph
 // The posterior (flat prior) is the softmax of these sums.
 static const char kLogStates[5] = {'A', 'C', 'G', 'T', '-'};
 
+// Besides the log terms (keys A,C,G,T,-), every row carries damage-aware AGREEMENT COUNTS used by the final call
+// when damage profiles were given: key '#' = number of reads at the column, keys a,c,g,t,_ = number of reads
+// whose observation is plausible under that true state, i.e. P(obs | state) >= kConsistent * max_s P(obs | s).
+// probReadPostDamage includes the damage profile, so a T at a read position with C->T damage counts as agreeing
+// with C (and with T), a T without damage only with T. A read base that is N adds nothing.
+static const char kAgreeStates[5] = {'a', 'c', 'g', 't', '_'};
+static const double kConsistent = 0.05;
+static bool gAgreementCounts = false; // set by run() when damage profiles were given (the only time they are used)
+
 std::unordered_map<char, double> assembly::readLogTerms(const std::array<double, 5>& p) {
     std::unordered_map<char, double> m;
+    double mx = 0.0;
+    bool uniform = true;
+    std::array<double, 5> v{};
     for (int b = 0; b < 5; ++b) {
-        const double v = std::isfinite(p[b]) ? std::max(p[b], 1e-12) : 1e-12;
-        m[kLogStates[b]] = std::log(v);
+        v[b] = std::isfinite(p[b]) ? std::max(p[b], 1e-12) : 1e-12;
+        m[kLogStates[b]] = std::log(v[b]);
+        mx = std::max(mx, v[b]);
+        if (b > 0 && std::fabs(v[b] - v[0]) > 1e-12) uniform = false;
+    }
+    if (!uniform && gAgreementCounts) {
+        m['#'] = 1.0;
+        for (int b = 0; b < 5; ++b) m[kAgreeStates[b]] = (v[b] >= kConsistent * mx) ? 1.0 : 0.0;
     }
     return m;
 }
@@ -798,6 +725,38 @@ void assembly::addLogTerms(std::unordered_map<char, double>& dst, const std::uno
         auto it = src.find(b);
         dst[b] += (it == src.end()) ? 0.0 : it->second; // operator[] starts a new entry at 0
     }
+    auto itn = src.find('#');
+    if (itn != src.end()) {
+        dst['#'] += itn->second;
+        for (char b : kAgreeStates) {
+            auto it = src.find(b);
+            if (it != src.end()) dst[b] += it->second;
+        }
+    }
+}
+
+// Damage-aware call (used when damage profiles were given): the state with the highest posterior from the summed
+// read log-likelihoods (damage included), accepted by the --mode rule applied to the fraction of reads that agree
+// with it (see readLogTerms): reckless = unique best state, normal >= 65%, strict >= 90% of the reads. minCov is
+// checked on the plain read count.
+char assembly::callBaseFromSoftCounts(const std::unordered_map<char, double>& row, int readCount, const std::string& mode, int minCov) const {
+    if (readCount <= 0 || readCount < minCov) return 'N';
+    std::array<double, 5> post{};
+    if (!logTermsPosterior(row, post)) return 'N';
+    int best = 0, nBest = 1;
+    for (int b = 1; b < 5; ++b) {
+        if (post[b] > post[best]) { best = b; nBest = 1; }
+        else if (post[b] == post[best]) { ++nBest; }
+    }
+    if (nBest != 1) return 'N';
+    if (mode == "reckless") return kLogStates[best];
+    auto itn = row.find('#');
+    const double n = (itn == row.end()) ? 0.0 : itn->second;
+    if (n <= 0.0) return 'N';
+    auto ita = row.find(kAgreeStates[best]);
+    const double freq = ((ita == row.end()) ? 0.0 : ita->second) / n;
+    if (mode == "strict") return (freq >= 0.90) ? kLogStates[best] : 'N';
+    return (freq >= 0.65) ? kLogStates[best] : 'N';
 }
 
 bool assembly::logTermsPosterior(const std::unordered_map<char, double>& logTerms, std::array<double, 5>& post) {
@@ -1073,7 +1032,7 @@ bool assembly::isSubset(const std::string& a, const std::vector<int>& aNodeIds,
 
 
 std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, std::pair<bool, int>>> assembly::mergeAllPaths(
-    const GraphAss& graph, const std::map<std::pair<int, int>, OverlapResult>& overlap_map, const std::vector<frags>& reads, int min_overlap_length, bool specifiedDeam, bool minimeta, GraphData new_graph_data, int lenMin) {
+    const GraphAss& graph, const std::map<std::pair<int, int>, OverlapResult>& overlap_map, const std::vector<frags>& reads, int min_overlap_length, bool specifiedDeam, bool minimeta, const GraphData& new_graph_data, int lenMin) {
 
     std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, std::pair<bool, int> >> contigs;
     std::unordered_set<int> visited;
@@ -1187,13 +1146,11 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
                 // Use positions to decide merge direction
                 bool is_i_to_j = (pos_in_i < pos_in_j);
 
-                OverlapResult best_overlap = get_overlap_length_and_score(RYcontig, reads[neighbor].rymer_sequence, min_overlap_length, lenMin);
-                OverlapResult best_overlap2 = get_overlap_length_and_score(reads[neighbor].rymer_sequence, RYcontig, min_overlap_length, lenMin);
-
-                if(!specifiedDeam){
-                     best_overlap = get_overlap_length_and_score(contig, reads[neighbor].sequence, min_overlap_length, lenMin);
-                     best_overlap2 = get_overlap_length_and_score(reads[neighbor].sequence, contig, min_overlap_length, lenMin);
-                }
+                // RY space with damage profiles, plain bases otherwise (the RY pair used to be computed and discarded)
+                const std::string& cA = specifiedDeam ? RYcontig : contig;
+                const std::string& rA = specifiedDeam ? reads[neighbor].rymer_sequence : reads[neighbor].sequence;
+                OverlapResult best_overlap = get_overlap_length_and_score(cA, rA, min_overlap_length, lenMin);
+                OverlapResult best_overlap2 = get_overlap_length_and_score(rA, cA, min_overlap_length, lenMin);
                 
 
 #ifdef DEBUGMERGEALL
@@ -1365,25 +1322,10 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
                    // Check if all bases in the overlap region match with the specified conditions
                     // best_overlap2 = overlap of the READ's suffix with the CONTIG's prefix, so compare
                     // read[R-L+i] with contig[i] (the old code compared the contig's suffix with the read's prefix).
-                    bool ryMatch = true;
                     const size_t L2 = static_cast<size_t>(best_overlap2.length);
                     const std::string& readSeq2 = reads[neighbor].sequence;
-                    if (L2 > readSeq2.size() || L2 > contig.size()) {
-                        ryMatch = false;
-                    }
-                    for (size_t i = 0; ryMatch && i < L2; ++i) {
-                        const char rb = readSeq2[readSeq2.size() - L2 + i];
-                        const char cb = contig[i];
-                        if (i < 5 || i + 5 >= L2) { // First and last 5 bases
-                            if (!isRYMatch(cb, rb)) {
-                                ryMatch = false;
-                            }
-                        } else { // Middle bases must be a perfect match
-                            if (cb != rb) {
-                                ryMatch = false;
-                            }
-                        }
-                    }
+                    bool ryMatch = (L2 <= readSeq2.size() && L2 <= contig.size())
+                                   && overlapConsistent(readSeq2, readSeq2.size() - L2, contig, 0, L2);
 
                     if (!ryMatch) {
                         continue; // Skip this neighbor as the overlap in the RY sequence is not consistent
@@ -1464,20 +1406,9 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 				{ // Merge the read into the contig using best_overlap
 
 				// Check if all bases in the overlap region match with the specified conditions
-				    bool ryMatch = true;
-				    for (size_t i = 0; i < best_overlap.length; ++i) {
-				        if (i < 5 || i >= best_overlap.length - 5) { // First and last 5 bases
-				            if (!isRYMatch(contig[contig.size() - best_overlap.length + i], reads[neighbor].sequence[i])) {
-				                ryMatch = false;
-				                break;
-				            }
-				        } else { // Middle bases must be a perfect match
-				            if (contig[contig.size() - best_overlap.length + i] != reads[neighbor].sequence[i]) {
-				                ryMatch = false;
-				                break;
-				            }
-				        }
-				    }
+				    const size_t L1 = static_cast<size_t>(best_overlap.length);
+				    bool ryMatch = (L1 <= contig.size() && L1 <= reads[neighbor].sequence.size())
+				                   && overlapConsistent(contig, contig.size() - L1, reads[neighbor].sequence, 0, L1);
 
 				    if (!ryMatch) {
 				        continue; // Skip this neighbor as the overlap in the RY sequence is not consistent
@@ -1572,6 +1503,7 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 			}
 			
 
+		syncRY(contig, RYcontig);
 		contigs.push_back({contig, scoringMatrix, nodeIDs, RYcontig, countMatrix, finalcut});
                     
     }
@@ -1585,19 +1517,20 @@ std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>
 assembly::removeSubsetContigs(const std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, std::pair<bool, int>>> & contigs) {
     std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, std::pair<bool, int>>> filteredContigs;
     std::unordered_set<size_t> toRemove;
+    std::unordered_map<size_t, size_t> parentOf; // removed contig -> the contig it was found inside
 
     for (size_t i = 0; i < contigs.size(); ++i) {
         if (toRemove.find(i) != toRemove.end()) {
             continue; // Skip already marked contigs
         }
 
-        std::string seq_i = std::get<0>(contigs[i]);
-        std::vector<int> nodeIds_i = std::get<2>(contigs[i]);
+        const std::string& seq_i = std::get<0>(contigs[i]);
+        const std::vector<int>& nodeIds_i = std::get<2>(contigs[i]);
 
         for (size_t j = 0; j < contigs.size(); ++j) {
             if (i != j && toRemove.find(j) == toRemove.end()) {
-                std::string seq_j = std::get<0>(contigs[j]);
-                std::vector<int> nodeIds_j = std::get<2>(contigs[j]);
+                const std::string& seq_j = std::get<0>(contigs[j]);
+                const std::vector<int>& nodeIds_j = std::get<2>(contigs[j]);
 
                 bool isISubsetOfJ = isSubset(seq_i, nodeIds_i, seq_j, nodeIds_j, 2);
                 bool isJSubsetOfI = isSubset(seq_j, nodeIds_j, seq_i, nodeIds_i, 2);
@@ -1605,6 +1538,7 @@ assembly::removeSubsetContigs(const std::vector<std::tuple<std::string, std::vec
                 if (isISubsetOfJ || isJSubsetOfI) {
                     if (isISubsetOfJ) {
                         toRemove.insert(i);
+                        parentOf[i] = j;
 #ifdef DEBUGASS
                         std::cerr << "Contig " << i << " is a subset of Contig " << j << " (i in j).\n";
                         std::cerr << "seq_i: " << seq_i << " seq_j: " << seq_j << "\n";
@@ -1613,6 +1547,7 @@ assembly::removeSubsetContigs(const std::vector<std::tuple<std::string, std::vec
                     }
                     if (isJSubsetOfI) {
                         toRemove.insert(j);
+                        parentOf[j] = i;
 #ifdef DEBUGASS
                         std::cerr << "Contig " << j << " is a subset of Contig " << i << " (j in i).\n";
                         std::cerr << "seq_i: " << seq_i << " seq_j: " << seq_j << "\n";
@@ -1623,17 +1558,45 @@ assembly::removeSubsetContigs(const std::vector<std::tuple<std::string, std::vec
         }
     }
 
+    std::unordered_map<size_t, size_t> keptIndex; // original index -> index in filteredContigs
     for (size_t i = 0; i < contigs.size(); ++i) {
         if (toRemove.find(i) == toRemove.end()) {
+            keptIndex[i] = filteredContigs.size();
             filteredContigs.push_back(contigs[i]);
-#ifdef DEBUGASS
-            std::cerr << "Adding Contig " << i << "\n";
-#endif
-        } else {
-#ifdef DEBUGASS
-            std::cerr << "Excluding Contig " << i << " from the results.\n";
-#endif
         }
+    }
+
+    // The reads of a removed (contained) contig are still evidence: add its counts and log terms to the kept
+    // contig that contains it, at the position where its sequence aligns (they used to be discarded). A contig
+    // that is "contained" only by node IDs and does not align is dropped as before.
+    std::unordered_set<size_t> touched;
+    for (const auto& [child, firstParent] : parentOf) {
+        size_t root = firstParent;
+        for (size_t guard = 0; toRemove.count(root) && parentOf.count(root) && guard < contigs.size(); ++guard) root = parentOf[root];
+        auto kit = keptIndex.find(root);
+        if (kit == keptIndex.end()) continue;
+        auto& parent = filteredContigs[kit->second];
+        const std::string& cseq = std::get<0>(contigs[child]);
+        const size_t off = uniqueExactPlacement(std::get<0>(parent), cseq);
+        if (off == std::string::npos) continue;
+        auto& pScores = std::get<1>(parent);
+        auto& pCounts = std::get<4>(parent);
+        const auto& cScores = std::get<1>(contigs[child]);
+        const auto& cCounts = std::get<4>(contigs[child]);
+        for (size_t k = 0; k < cseq.size(); ++k) {
+            if (off + k < pScores.size() && k < cScores.size()) addLogTerms(pScores[off + k], cScores[k]);
+            if (off + k < pCounts.size() && k < cCounts.size()) {
+                for (const auto& [b, c] : cCounts[k]) pCounts[off + k][b] += c;
+            }
+        }
+        touched.insert(kit->second);
+    }
+    for (size_t t : touched) {
+        auto& c = filteredContigs[t];
+        std::string& seq = std::get<0>(c);
+        const auto& counts = std::get<4>(c);
+        for (size_t k = 0; k < seq.size() && k < counts.size(); ++k) seq[k] = callContigBase(counts[k], seq[k]);
+        syncRY(seq, std::get<3>(c));
     }
 
     return filteredContigs;
@@ -1755,194 +1718,7 @@ int overlapLength, bool isOverlapAtEnd, string mode)
         mergedCountMatrix.resize(mergedSeq.size());
 
         int seq1Start = seq1.size() - overlapLength;
-		// go through each base of the overlap to decide what to do. 
-        for (int ov = 0; ov < overlapLength; ++ov) {
-            int seq1Index = seq1Start + ov;
-            int seq2Index = ov;
-			// ANY MISMATCHING BASES IN THE OVERLAP
-            if (seq1[seq1Index] != seq2[seq2Index])
-			{
-#ifdef DEBUGASS2
-                std::cerr << "Mismatch between seq1[" << seq1Index << "]=" << seq1[seq1Index] << " and seq2[" << seq2Index << "]=" << seq2[seq2Index] << "\n";
-                std::cerr << "Scoring matrix for seq1[" << seq1Index << "]: ";
-                for (const auto& [base, score] : scoringMatrix1[seq1Index]) {
-                    std::cerr << base << ": " << score << " ";
-                }
-                std::cerr << "\nScoring matrix for seq2[" << seq2Index << "]: ";
-                for (const auto& [base, score] : scoringMatrix2[seq2Index]) {
-                    std::cerr << base << ": " << score << " ";
-                }
-                std::cerr << "\n";
 
-                std::cerr << "Count matrix for seq1[" << seq1Index << "]: ";
-                for (const auto& [base, score] : countMatrix1[seq1Index]) {
-                    std::cerr << base << ": " << score << " ";
-                }
-                cerr << "\n";
-                std::cerr << "Count matrix for seq2[" << seq2Index << "]: ";
-                for (const auto& [base, score] : countMatrix2[seq2Index]) {
-                    std::cerr << base << ": " << score << " ";
-                }
-                std::cerr << "\n";
-#endif
-				// SPECIFIC CASE FOR GAPS - ALWAYS MAJORITY RULE
-                if(seq1[seq1Index] == '-' || seq2[seq2Index] == '-'){
-                   
-                   if((mergedCountMatrix[seq1Index][seq1[seq1Index]] + countMatrix2[seq2Index][seq1[seq1Index]]) < (mergedCountMatrix[seq1Index][seq2[seq2Index]] + countMatrix2[seq2Index][seq2[seq2Index]])){
-						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-						}
-                        mergedSeq[seq1Index] = seq2[seq2Index];
-                        mergedRySeq[seq1Index] = ry2[seq2Index];
-                   }
-				   continue;
-                }
-				// TRANSITIONS
-                if(seq1[seq1Index] == 'C' && seq2[seq2Index] == 'T' || seq1[seq1Index] == 'T' && seq2[seq2Index] == 'C' || seq1[seq1Index] == 'G' && seq2[seq2Index] == 'A' || seq1[seq1Index] == 'A' && seq2[seq2Index] == 'G')
-		        {
-			    if (mode == "reckless")
-			    {
-			        if ((mergedCountMatrix[seq1Index][seq1[seq1Index]] + countMatrix2[seq2Index][seq1[seq1Index]]) < (mergedCountMatrix[seq1Index][seq2[seq2Index]] + countMatrix2[seq2Index][seq2[seq2Index]]))
-				{		
-					
-
-			            // reckless mode, everything is handle based on majority rule - the default is seq1 we only need to change to seq2 when the count is higher.
-						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-						}
-			            mergedSeq[seq1Index] = seq2[seq2Index];
-			            mergedRySeq[seq1Index] = ry2[seq2Index];
-				}
-				
-			    } else if(mode == "strict"){
-			        double countSeq1 = mergedCountMatrix[seq1Index][seq1[seq1Index]] + countMatrix2[seq2Index][seq1[seq1Index]];
-			        double countSeq2 = mergedCountMatrix[seq1Index][seq2[seq2Index]] + countMatrix2[seq2Index][seq2[seq2Index]];
-
-			        double total = countSeq1 + countSeq2;
-			        if (countSeq1 / total >= 0.9) {
-						continue;
-  
-             
-		            } else if (countSeq2 / total >= 0.9) {
-		            
-						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-						}
-		                mergedSeq[seq1Index] = seq2[seq2Index];
-		                mergedRySeq[seq1Index] = ry2[seq2Index];
-	        
-		      	    }else{
-						
-		        	    mergedSeq[seq1Index] = 'N';
-						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-						}
-		                mergedRySeq[seq1Index] = 'N';
-		      	    }
-
-			    }else{
-       
-			        double countSeq1 = mergedCountMatrix[seq1Index][seq1[seq1Index]] + countMatrix2[seq2Index][seq1[seq1Index]];
-			        double countSeq2 = mergedCountMatrix[seq1Index][seq2[seq2Index]] + countMatrix2[seq2Index][seq2[seq2Index]];
-
-			        double total = countSeq1 + countSeq2;
-			        if (countSeq1 / total >= 0.65) {
-						continue;
-  
-             
-		            } else if (countSeq2 / total >= 0.65) {
-		            
-						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-						}
-		                mergedSeq[seq1Index] = seq2[seq2Index];
-		                mergedRySeq[seq1Index] = ry2[seq2Index];
-	        
-		      	    }else{
-						
-		        	    mergedSeq[seq1Index] = 'N';
-						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-						    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-						}
-		                mergedRySeq[seq1Index] = 'N';
-		      	    }
-			    }    
-				
-		     
-		        } else{
-			// TRANSVERSIONS
-				    if (mode == "reckless")
-				    {
-						if ((mergedCountMatrix[seq1Index][seq1[seq1Index]] + countMatrix2[seq2Index][seq1[seq1Index]]) < (mergedCountMatrix[seq1Index][seq2[seq2Index]] + countMatrix2[seq2Index][seq2[seq2Index]]))
-						{
-							
-			
-					            // reckless mode, everything is handle based on majority rule - the default is seq1 we only need to change to seq2 when the count is higher.
-								for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-								    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-								}
-					            mergedSeq[seq1Index] = seq2[seq2Index];
-					            mergedRySeq[seq1Index] = ry2[seq2Index];
-						}
-			
-				    } else if(mode == "strict"){
-				    // In strict mode transversions are being masked as Ns. To avoid any missincopration based on ancient damage
-				    // This is the normal mode: transistion have to have a 0.75 majority to be accepted
-				        double countSeq1 = mergedCountMatrix[seq1Index][seq1[seq1Index]] + countMatrix2[seq2Index][seq1[seq1Index]];
-				    	double countSeq2 = mergedCountMatrix[seq1Index][seq2[seq2Index]] + countMatrix2[seq2Index][seq2[seq2Index]];
-		
-						double total = countSeq1 + countSeq2;
-                                
-						if (countSeq2 / total >= 0.9) {
-
-				                
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-							}
-			        	    mergedSeq[seq1Index] = seq2[seq2Index];
-			        	    mergedRySeq[seq1Index] = ry2[seq2Index];
-				    	} else if(countSeq1 / total >= 0.9){
-							continue;
-						}else{
-				        	
-			        	    mergedSeq[seq1Index] = 'N';
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-							}
-			                mergedRySeq[seq1Index] = 'N';
-			    	
-						}
-				    }else{
-				
-				        double countSeq1 = mergedCountMatrix[seq1Index][seq1[seq1Index]] + countMatrix2[seq2Index][seq1[seq1Index]];
-				    	double countSeq2 = mergedCountMatrix[seq1Index][seq2[seq2Index]] + countMatrix2[seq2Index][seq2[seq2Index]];
-		
-						double total = countSeq1 + countSeq2;
-						if (countSeq2 / total >= 0.65) {
-
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-							}
-				            mergedSeq[seq1Index] = seq2[seq2Index];
-				            mergedRySeq[seq1Index] = ry2[seq2Index];
-			
-				        } else if (countSeq1 / total >= 0.65){
-				    	    continue;
-				        }else{
-				            mergedSeq[seq1Index] = 'N';
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq1Index][base] += countMatrix2[seq2Index][base];
-							}
-							
-				            mergedRySeq[seq1Index] = 'N';
-				        }
-				    }
-				}	
-				// MATCH we do nothing because it stays the same!	
-		    }
-		}
-
-                
         // The overlap columns hold evidence from BOTH contigs. The branches above only added contig 2's counts
         // when seq2 won or the column was masked; at matching columns and where seq1 won they were dropped.
         // Recompute every overlap column (counts and log-likelihood sums) as contig1 + contig2 (independent of the branch taken).
@@ -2032,199 +1808,6 @@ int overlapLength, bool isOverlapAtEnd, string mode)
         mergedCountMatrix.resize(mergedSeq.size());
 
         int seq2Start = seq2.size() - overlapLength;
-        for (int ov = 0; ov < overlapLength; ++ov) {
-            int seq2Index = seq2Start + ov;
-            int seq1Index = ov;
-
-
-            if (seq2[seq2Index] != seq1[seq1Index]) {
-#ifdef DEBUGASS2
-                std::cerr << "Mismatch between seq2[" << seq2Index << "]=" << seq2[seq2Index] << " and seq1[" << seq1Index << "]=" << seq1[seq1Index] << "\n";
-                std::cerr << "Scoring matrix for seq2[" << seq2Index << "]: ";
-                for (const auto& [base, score] : scoringMatrix2[seq2Index]) {
-                    std::cerr << base << ": " << score << " ";
-                }
-                std::cerr << "\nScoring matrix for seq1[" << seq1Index << "]: ";
-                for (const auto& [base, score] : scoringMatrix1[seq1Index]) {
-                    std::cerr << base << ": " << score << " ";
-                }
-                std::cerr << "\n";
-
-                std::cerr << "Count matrix for seq1[" << seq1Index << "]: ";
-                for (const auto& [base, score] : countMatrix1[seq1Index]) {
-                    std::cerr << base << ": " << score << " ";
-                }
-
-                std::cerr << "Count matrix for seq2[" << seq2Index << "]: ";
-                for (const auto& [base, score] : countMatrix2[seq2Index]) {
-                    std::cerr << base << ": " << score << " ";
-                }
-                std::cerr << "\n";
-                if(seq1[seq1Index] == '-' || seq2[seq2Index] == '-'){
-                    //cerr << "Error we have a dash" << endl;
-                }
-                std::cerr << "\n";
-#endif
-                if(seq1[seq1Index] == '-' || seq2[seq2Index] == '-'){
-                   
-                   if((mergedCountMatrix[seq2Index][seq2[seq2Index]] + countMatrix1[seq1Index][seq2[seq2Index]]) < (countMatrix1[seq1Index][seq1[seq1Index]] + mergedCountMatrix[seq2Index][seq1[seq1Index]])){
-						for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-						    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-						}
-						
-                        mergedSeq[seq2Index] = seq1[seq1Index];   // was seq2[seq1Index] (wrong string)
-                        mergedRySeq[seq2Index] = ry1[seq1Index];  // was ry2[seq1Index]
-                   }
-				   continue;
-                }
-
-				// TRANSITIONS
-                if(seq1[seq1Index] == 'C' && seq2[seq2Index] == 'T' || seq1[seq1Index] == 'T' && seq2[seq2Index] == 'C' || seq1[seq1Index] == 'G' && seq2[seq2Index] == 'A' || seq1[seq1Index] == 'A' && seq2[seq2Index] == 'G')
-					
-				{				
-					
-					if (mode == "reckless")
-					{
-						if ((mergedCountMatrix[seq2Index][seq2[seq2Index]] + countMatrix1[seq1Index][seq2[seq2Index]]) < (mergedCountMatrix[seq2Index][seq1[seq1Index]] + countMatrix1[seq1Index][seq1[seq1Index]]))
-							
-						{
-				
-						
-		        			// reckless mode, everything is handle based on majority rule - the default is seq1 we only need to change to seq2 when the count is higher.
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-							}
-							
-		        			mergedSeq[seq2Index] = seq1[seq1Index];
-		        			mergedRySeq[seq2Index] = ry1[seq1Index];
-						}
-						
-				    } else if(mode == "strict"){
-						// This is the normal mode: transistion have to have a 0.75 majority to be accepted
-		    			double countSeq1 = mergedCountMatrix[seq2Index][seq2[seq2Index]] + countMatrix1[seq1Index][seq2[seq2Index]];
-		    			double countSeq2 = mergedCountMatrix[seq2Index][seq1[seq1Index]] + countMatrix1[seq1Index][seq1[seq1Index]];
-
-						double total = countSeq1 + countSeq2;
-						if (countSeq2 / total >= 0.9) {
-              
-	            			if (verbose_) cerr << "switching " << countSeq2 / total << endl;
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-							}
-							
-	            			mergedSeq[seq2Index] = seq1[seq1Index];
-	            			mergedRySeq[seq2Index] = ry1[seq1Index];
-	        			} else if(countSeq1 / total >= 0.9) {
-	    			        continue;
-	        			}else{
-	    			  
-	            			mergedSeq[seq2Index] = 'N';
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-							}
-							
-	                        mergedRySeq[seq2Index] = 'N';
-	        			}
-					}else{
-						// This is the normal mode: transistion have to have a 0.75 majority to be accepted
-		    			double countSeq1 = mergedCountMatrix[seq2Index][seq2[seq2Index]] + countMatrix1[seq1Index][seq2[seq2Index]];
-		    			double countSeq2 = mergedCountMatrix[seq2Index][seq1[seq1Index]] + countMatrix1[seq1Index][seq1[seq1Index]];
-
-						double total = countSeq1 + countSeq2;
-						if (countSeq2 / total >= 0.65) {
-              
-	            			if (verbose_) cerr << "switching " << countSeq2 / total << endl;
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-							}
-							
-	            			mergedSeq[seq2Index] = seq1[seq1Index];
-	            			mergedRySeq[seq2Index] = ry1[seq1Index];
-	        			} else if(countSeq1 / total >= 0.65) {
-	    			        continue;
-	        			}else{
-	    			  
-	            			mergedSeq[seq2Index] = 'N';
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-							}
-							
-	                        mergedRySeq[seq2Index] = 'N';
-	        			}
-					}
-						
-				     
-				} else{
-					// TRANSVERSIONS
-					if (mode == "reckless")
-					{
-						if ((mergedCountMatrix[seq2Index][seq2[seq2Index]] + countMatrix1[seq1Index][seq2[seq2Index]]) < (mergedCountMatrix[seq2Index][seq1[seq1Index]] + countMatrix1[seq1Index][seq1[seq1Index]]))
-							
-						{
-		        			// reckless mode, everything is handle based on majority rule - the default is seq2 we only need to change to seq1 when the count is higher.
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-							}
-							
-		        			mergedSeq[seq2Index] = seq1[seq1Index];
-		        			mergedRySeq[seq2Index] = ry1[seq1Index];
-						}
-						
-				    } else if(mode == "strict"){
-						// In strict mode transversions are being masked as Ns. To avoid any missincopration based on ancient damage
-						// This is the normal mode: transistion have to have a 0.75 majority to be accepted
-		    			double countSeq1 = mergedCountMatrix[seq2Index][seq2[seq2Index]] + countMatrix1[seq1Index][seq2[seq2Index]];
-		    			double countSeq2 = mergedCountMatrix[seq2Index][seq1[seq1Index]] + countMatrix1[seq1Index][seq1[seq1Index]];
-						
-						double total = countSeq1 + countSeq2;
-						if (countSeq2 / total >= 0.9) {
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-							}
-							
-	            			mergedSeq[seq2Index] = seq1[seq1Index];
-	            			mergedRySeq[seq2Index] = ry1[seq1Index];
-	        			} else if (countSeq1 / total >= 0.9) {
-							continue;
-	        			}else{
-	            			mergedSeq[seq2Index] = 'N';
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-							}
-							
-	                        mergedRySeq[seq2Index] = 'N';
-	        			}
-					}else{
-		    			double countSeq1 = mergedCountMatrix[seq2Index][seq2[seq2Index]] + countMatrix1[seq1Index][seq2[seq2Index]];
-		    			double countSeq2 = mergedCountMatrix[seq2Index][seq1[seq1Index]] + countMatrix1[seq1Index][seq1[seq1Index]];
-						
-						double total = countSeq1 + countSeq2;
-						if (countSeq2 / total >= 0.65) {
-						
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-							}
-							
-	            			mergedSeq[seq2Index] = seq1[seq1Index];
-	            			mergedRySeq[seq2Index] = ry1[seq1Index];
-	        			} else if (countSeq1 / total >= 0.65) {
-	    			        
-							continue;
-	        			}else{
-							//cerr << "Masking " << countSeq2 / total << endl;
-	            			mergedSeq[seq2Index] = 'N';
-							for (const char base : {'A', 'C', 'G', 'T', '-'}) {
-							    mergedCountMatrix[seq2Index][base] += countMatrix1[seq1Index][base];
-							}
-							
-	                        mergedRySeq[seq2Index] = 'N';
-	        			}
-					}
-				}	
-			// MATCH we do nothing because it stays the same!	
-			}
-		}
-
 
         // Same as above: overlap columns = countMatrix2 + countMatrix1, whatever branch was taken.
         for (int ov = 0; ov < overlapLength; ++ov) {
@@ -2301,18 +1884,55 @@ int overlapLength, bool isOverlapAtEnd, string mode)
 	// Re-call every column from the (now complete) counts with the --mode rule from the usage text
 	// (callBaseFromCounts). This replaces a per-mode block whose strict mode used 0.9 for transitions but 0.65
 	// for transversions, contradicting the usage text, and which printed one stderr line per changed column.
+	// Inside contigs the base is the plain count majority (a tie or no coverage keeps the current base); the --mode
+	// threshold is applied only once, in the final consensus call. Masking with N here (as before, for normal and
+	// strict) made later overlaps fail against the N columns, so strict mode fragmented into more contigs.
 	for (size_t i = 0; i < mergedSeq.size() && i < mergedCountMatrix.size(); ++i) {
-	    const char called = callBaseFromCounts(mergedCountMatrix[i], mode, 1);
+	    const char called = callContigBase(mergedCountMatrix[i], mergedSeq[i]);
 	    if (verbose_ && called != mergedSeq[i]) {
 	        std::cerr << "[keelime] mergeContigs: column " << i << " '" << mergedSeq[i] << "' -> '" << called << "' (" << mode << " mode)\n";
 	    }
 	    mergedSeq[i] = called;
 	}
+	syncRY(mergedSeq, mergedRySeq);
 
     return {mergedSeq, mergedScoringMatrix, mergedNodeIDs, mergedRySeq, mergedCountMatrix, finalcut};
 }
 
 
+
+// Keeps the damage-tolerant copy of a contig in step with its sequence after columns were re-called: a column
+// that was R/Y (a read end) stays R/Y but takes the purine/pyrimidine class of the new base, every other column
+// takes the new base itself ('N' and '-' included). mergeContigs used to re-call the sequence but leave the RY
+// copy unchanged, so later RY-space overlaps compared against stale bases.
+void assembly::syncRY(const std::string& seq, std::string& ry) {
+    if (ry.size() != seq.size()) { ry = seq; return; }
+    for (size_t i = 0; i < seq.size(); ++i) {
+        const char b = seq[i];
+        if (ry[i] == 'R' || ry[i] == 'Y') {
+            if (b == 'A' || b == 'G') ry[i] = 'R';
+            else if (b == 'C' || b == 'T') ry[i] = 'Y';
+            else ry[i] = b;
+        } else {
+            ry[i] = b;
+        }
+    }
+}
+
+// Plain majority of a contig column (A,C,G,T,'-'); ties and columns without counts keep `current`.
+char assembly::callContigBase(const std::unordered_map<char, int>& counts, char current) const {
+    static const char kBases[5] = {'A', 'C', 'G', 'T', '-'};
+    int best = 0, nBest = 0;
+    char bestBase = current;
+    for (char b : kBases) {
+        auto it = counts.find(b);
+        const int c = (it == counts.end()) ? 0 : std::max(0, it->second);
+        if (c > best) { best = c; bestBase = b; nBest = 1; }
+        else if (c == best && c > 0) { ++nBest; }
+    }
+    if (best == 0 || nBest != 1) return current;
+    return bestBase;
+}
 
 char assembly::callBaseFromCounts(const std::unordered_map<char, int>& counts, const std::string& mode, int minCov) const {
     // Only A,C,G,T and '-' (deletion) are evidence; other keys (e.g. 'N' created by operator[]) are ignored.
@@ -2356,6 +1976,104 @@ bool assembly::basesMatchWithDamage(char a, char b) {
     if ((a == 'C' && b == 'T') || (a == 'T' && b == 'C')) return true;
     if ((a == 'G' && b == 'A') || (a == 'A' && b == 'G')) return true;
     return false;
+}
+
+// Read/contig overlap check before a read is merged into a contig: the first and last damageWindow_ columns only
+// need the same purine/pyrimidine class (damage at read ends), the interior must match except for a few
+// transitions (C<->T, G<->A, or an N): at most max(1, interior/10), and no transversion or gap mismatch. The
+// interior used to have to match exactly, so one deaminated base past position 5 (common in highly damaged
+// reads, and without damage profiles) rejected a correct overlap.
+bool assembly::overlapConsistent(const std::string& a, size_t aStart, const std::string& b, size_t bStart, size_t L) const {
+    if (aStart + L > a.size() || bStart + L > b.size()) return false;
+    const size_t W = static_cast<size_t>(damageWindow_);
+    const size_t interior = (L > 2 * W) ? L - 2 * W : 0;
+    const size_t maxTransitions = std::max<size_t>(1, interior / 10);
+    size_t transitions = 0;
+    for (size_t i = 0; i < L; ++i) {
+        const char x = a[aStart + i], y = b[bStart + i];
+        if (i < W || i + W >= L) {
+            if (!isRYMatchC(x, y)) return false;
+            continue;
+        }
+        if (x == y) continue;
+        const bool transition = (x == 'N' || y == 'N') || (x == 'C' && y == 'T') || (x == 'T' && y == 'C') || (x == 'G' && y == 'A') || (x == 'A' && y == 'G');
+        if (!transition) return false;
+        if (++transitions > maxTransitions) return false;
+    }
+    return true;
+}
+
+bool assembly::isRYMatchC(char a, char b) {
+    if (a == b || a == '-' || b == '-') return true;
+    const bool ra = (a == 'A' || a == 'G' || a == 'a' || a == 'g'), rb = (b == 'A' || b == 'G' || b == 'a' || b == 'g');
+    const bool ya = (a == 'C' || a == 'T' || a == 'c' || a == 't'), yb = (b == 'C' || b == 'T' || b == 'c' || b == 't');
+    return (ra && rb) || (ya && yb);
+}
+
+// An anchor must cover at least this many bases of the node (or the whole node if it is shorter): with C<->T and
+// G<->A tolerated, a 1-2 base "anchor" matches about half of the time by chance.
+static const size_t kMinAnchor = 8;
+
+// Offset of `inner` in `outer` with the fewest mismatches (exact base comparison; N and '-' not compared), if
+// that offset is unique and has at most max(1, 2%) mismatches; npos otherwise. Used to add the reads of a removed
+// subset contig to its parent: findAlignmentPosition (first R/Y-tolerant hit) put them on wrong columns too often.
+size_t assembly::uniqueExactPlacement(const std::string& outer, const std::string& inner) {
+    if (inner.empty() || inner.size() > outer.size()) return std::string::npos;
+    const size_t maxMis = std::max<size_t>(1, inner.size() / 50);
+    size_t best = std::string::npos, bestMis = maxMis + 1, nBest = 0;
+    for (size_t off = 0; off + inner.size() <= outer.size(); ++off) {
+        size_t mis = 0;
+        for (size_t k = 0; k < inner.size() && mis <= bestMis && mis <= maxMis; ++k) {
+            const char a = outer[off + k], b = inner[k];
+            if (a == 'N' || b == 'N' || a == '-' || b == '-') continue;
+            if (a != b) ++mis;
+        }
+        if (mis > maxMis) continue;
+        if (mis < bestMis) { bestMis = mis; best = off; nBest = 1; }
+        else if (mis == bestMis) ++nBest;
+    }
+    return (nBest == 1) ? best : std::string::npos;
+}
+
+// Longest p (<= node length) such that the last p bases of `contig` match the first p bases of `node`
+// (C<->T / G<->A and N in the contig tolerated). 0 = no anchor.
+size_t assembly::anchorSuffixInNodePrefix(const std::string& contig, const std::string& node) {
+    for (size_t p = std::min(contig.size(), node.size()); p > 0; --p) {
+        bool ok = true;
+        for (size_t k = 0; k < p && ok; ++k) {
+            const char c = contig[contig.size() - p + k];
+            if (c != 'N' && c != '-' && !basesMatchWithDamage(c, node[k])) ok = false;
+        }
+        if (ok) return (p >= std::min<size_t>(node.size(), kMinAnchor)) ? p : 0; // short anchors match by chance
+    }
+    return 0;
+}
+
+// Longest q (<= node length) such that the first q bases of `contig` match the last q bases of `node`.
+size_t assembly::anchorPrefixInNodeSuffix(const std::string& contig, const std::string& node) {
+    for (size_t q = std::min(contig.size(), node.size()); q > 0; --q) {
+        bool ok = true;
+        for (size_t k = 0; k < q && ok; ++k) {
+            const char c = contig[k];
+            if (c != 'N' && c != '-' && !basesMatchWithDamage(c, node[node.size() - q + k])) ok = false;
+        }
+        if (ok) return (q >= std::min<size_t>(node.size(), kMinAnchor)) ? q : 0;
+    }
+    return 0;
+}
+
+// True if the last `ov` bases of `left` agree with the first `ov` bases of `right` in at least `minFrac` of the
+// columns where both have a base (C<->T / G<->A count as agreement; N and '-' are not compared).
+bool assembly::overlapAgrees(const std::string& left, const std::string& right, size_t ov, double minFrac) {
+    if (ov == 0 || ov > left.size() || ov > right.size()) return false;
+    size_t compared = 0, agree = 0;
+    for (size_t k = 0; k < ov; ++k) {
+        const char a = left[left.size() - ov + k], b = right[k];
+        if (a == 'N' || b == 'N' || a == '-' || b == '-') continue;
+        ++compared;
+        if (basesMatchWithDamage(a, b)) ++agree;
+    }
+    return compared > 0 && static_cast<double>(agree) >= minFrac * static_cast<double>(compared);
 }
 
 MergeResult assembly::tryMergeContigs(
@@ -2754,62 +2472,38 @@ MergeResult assembly::tryMergeContigs(
         int common_node_id = common_nodeIDs.front();
         std::string common_node_seq = std::get<0>(nodeSequenceMap.at(common_node_id));
 
-        auto findMatch = [this](const std::string& contig, const std::string& node_seq, bool from_start) -> size_t {
-            size_t max_match_length = std::min(contig.size(), node_seq.size());
-            size_t len = 0;
-
-            if (from_start) {
-                // Start from the beginning of the contig and the end of the node_seq
-                for (size_t i = 0; i < max_match_length; ++i) {
-                    if (!basesMatchWithDamage(contig[i], node_seq[node_seq.size() - max_match_length + i])) {
-                        break; // Stop at the first mismatch considering DNA damage
-                    }
-                    len++;
-                }
-            } else {
-                // Start from the end of the contig and the beginning of the node_seq
-                for (size_t i = 0; i < max_match_length; ++i) {
-                    if (!basesMatchWithDamage(contig[contig.size() - max_match_length + i], node_seq[i])) {
-                        break; // Stop at the first mismatch considering DNA damage
-                    }
-                    len++;
-                }
+        // Where does each contig sit in the shared node? p = longest suffix of contig i that matches a prefix of the
+        // node, q = longest prefix of contig j that matches a suffix of the node (C<->T / G<->A and N tolerated).
+        // The gap between them is node length - p - q: >= 0 -> bridge with that many Ns, < 0 -> the contigs overlap
+        // by -gap bases, which must agree before they are merged. The old code compared fixed windows, stopped at the
+        // first mismatch and computed the N count in size_t: a "negative" count fell through to a merge with
+        // overlap 0, so the shared bases were written twice; contigs without any anchor were concatenated.
+        auto tryNode = [&](const std::string& left, const std::string& right, bool leftIsI) {
+            const size_t p = anchorSuffixInNodePrefix(left, common_node_seq);
+            const size_t q = anchorPrefixInNodeSuffix(right, common_node_seq);
+            if (p == 0 || q == 0) return false;
+            const long gap = static_cast<long>(common_node_seq.size()) - static_cast<long>(p) - static_cast<long>(q);
+            if (gap >= 0) {
+                result.canMerge = true;
+                result.isOverlapAtEnd = leftIsI;
+                result.numN = static_cast<int>(gap);
+                return true;
             }
-
-            return len;
+            const size_t ov = static_cast<size_t>(-gap);
+            if (ov >= left.size() || ov >= right.size() || !overlapAgrees(left, right, ov, 0.9)) return false;
+            result.canMerge = true;
+            result.isOverlapAtEnd = leftIsI;
+            result.numN = -1;
+            result.best_overlap.length = static_cast<int>(ov);
+            result.best_overlap.score = static_cast<double>(ov);
+            return true;
         };
 
-
         if (nodeIDs_i.back() == common_node_id && nodeIDs_j.front() == common_node_id && cutbool_i.second < 2 && cutbool_j.second != 1 && cutbool_j.second != 3) {
-            size_t match_length_i = findMatch(seq_i, common_node_seq, false);
-            size_t match_length_j = findMatch(seq_j, common_node_seq, true);
-            //cerr << "match_length_i " << match_length_i << " match_length_j " << match_length_j << endl;
-            if (match_length_i > 0 && match_length_j > 0) {
-                int numN = common_node_seq.size() - (match_length_i + match_length_j);
-                result.canMerge = true;
-                result.isOverlapAtEnd = true;
-                result.numN = numN;
-            } else {
-                result.canMerge = true;
-                result.isOverlapAtEnd = true;
-                result.numN = 0;
-            }
+            tryNode(seq_i, seq_j, true);
         }
-
-        if (nodeIDs_j.back() == common_node_id && nodeIDs_i.front() == common_node_id&& cutbool_j.second < 2 && cutbool_i.second != 1 && cutbool_i.second != 3) {
-            size_t match_length_j = findMatch(seq_j, common_node_seq, false);
-            size_t match_length_i = findMatch(seq_i, common_node_seq, true);
-            //cerr << "2match_length_i " << match_length_i << " match_length_j " << match_length_j << endl;
-            if (match_length_j > 0 && match_length_i > 0) {
-                int numN = common_node_seq.size() - (match_length_i + match_length_j);
-                result.canMerge = true;
-                result.isOverlapAtEnd = false;
-                result.numN = numN;
-            } else {
-                result.canMerge = true;
-                result.isOverlapAtEnd = false;
-                result.numN = 0;
-            }
+        if (!result.canMerge && nodeIDs_j.back() == common_node_id && nodeIDs_i.front() == common_node_id && cutbool_j.second < 2 && cutbool_i.second != 1 && cutbool_i.second != 3) {
+            tryNode(seq_j, seq_i, false);
         }
         //cerr << "return after node id length == 1" << endl;
         return result;
@@ -3426,12 +3120,10 @@ assembly::checkAndMergeContigs(
     // seq_i/seq_j are the RY-mer strings (tuple element 3), s_i/s_j the plain sequences (element 0). As elsewhere
     // (find_overlaps, mergeAllPaths): RY space when damage profiles were given, plain bases otherwise.
     // (This used to be inverted.)
-    OverlapResult overlapResult = get_overlap_length_and_score(seq_i, seq_j, lenMin, scoreMin);
-    OverlapResult overlapResult2 = get_overlap_length_and_score(seq_j, seq_i, lenMin, scoreMin);
-    if (!specifiedDeam) {
-        overlapResult = get_overlap_length_and_score(s_i, s_j, lenMin, scoreMin);
-        overlapResult2 = get_overlap_length_and_score(s_j, s_i, lenMin, scoreMin);
-    }
+    const std::string& oi = specifiedDeam ? seq_i : s_i;
+    const std::string& oj = specifiedDeam ? seq_j : s_j;
+    OverlapResult overlapResult = get_overlap_length_and_score(oi, oj, lenMin, scoreMin);
+    OverlapResult overlapResult2 = get_overlap_length_and_score(oj, oi, lenMin, scoreMin);
 
 #ifdef DEBUGASS2
     std::cerr << "OverlapResult: length = " << overlapResult.length << ", score = " << overlapResult.score << " length of common node ids " << commonNodeIds.size() << "\n";
@@ -3463,8 +3155,10 @@ assembly::checkAndMergeContigs(
         overlapResult2.length < s_i.size() && overlapResult2.length < s_j.size() &&
         (overlapResult.score < overlapResult2.score || overlapResult.length < overlapResult2.length)) {
         
+        // overlapResult2 = suffix of j over prefix of i, so the merged contig is j + i[L:]. mergeContigs(c1, c2, L,
+        // false) builds c2 + c1[L:]; the old call passed (contig_j, contig_i) and so built i + j[L:].
         bool isOverlapAtEnd = false;
-        auto mergedContig = mergeContigs(contig_j, contig_i, overlapResult2.length, isOverlapAtEnd, mode);
+        auto mergedContig = mergeContigs(contig_i, contig_j, overlapResult2.length, isOverlapAtEnd, mode);
 
 #ifdef DEBUGASS2
         std::cerr << "Merged contigs: new sequence overlap2 = " << std::get<0>(mergedContig) << "\n";
@@ -3478,61 +3172,44 @@ assembly::checkAndMergeContigs(
 #ifdef DEBUGASS2
         std::cerr << "Forcing overlap due to common node IDs\n";
 #endif
-        auto findMatch = [this](const std::string& contig, const std::string& node_seq, bool from_start) -> size_t {
-            size_t max_match_length = std::min(contig.size(), node_seq.size());
-            size_t len = 0;
-
-            if (from_start) {
-                // Start from the beginning of the contig and the end of the node_seq
-                for (size_t i = 0; i < max_match_length; ++i) {
-                    if (!basesMatchWithDamage(contig[i], node_seq[node_seq.size() - max_match_length + i])) {
-                        break; // Stop at the first mismatch considering DNA damage
-                    }
-                    len++;
-                }
-            } else {
-                // Start from the end of the contig and the beginning of the node_seq
-                for (size_t i = 0; i < max_match_length; ++i) {
-                    if (!basesMatchWithDamage(contig[contig.size() - max_match_length + i], node_seq[i])) {
-                        break; // Stop at the first mismatch considering DNA damage
-                    }
-                    len++;
-                }
-            }
-
-            return len;
-        };
-
-        std::set<int> uniqueNodeIds(commonNodeIds.begin(), commonNodeIds.end());
-
-        size_t forcedOverlapLength = 0;
-
-        // Calculate forced overlap length based on unique node IDs and nodeSequenceMap
-        for (int nodeID : uniqueNodeIds) {
-            auto it = nodeSequenceMap.find(nodeID);
-            if (it != nodeSequenceMap.end()) {
-                const auto& node_tuple = it->second;
-                const std::string& node_seq = std::get<0>(node_tuple);
-                size_t node_length = std::get<1>(node_tuple);
-
-                if (nodeID == *uniqueNodeIds.begin()) {
-                    // For the first unique node ID, use findMatch
-                    size_t matchLengthStart = findMatch(s_i, node_seq, true);
-                    forcedOverlapLength += matchLengthStart;
-                } else if (nodeID == *uniqueNodeIds.rbegin()) {
-                    // For the last unique node ID, use findMatch
-                    size_t matchLengthEnd = findMatch(s_j, node_seq, false);
-                    forcedOverlapLength += matchLengthEnd;
-                } else {
-                    // For other node IDs, add the node length from the map
-                    forcedOverlapLength += node_length;
-                }
+        // Expected overlap of i's end and j's start from the shared nodes in REFERENCE PATH order (the old code
+        // used node-ID order): j's bases in the first shared node + the lengths of the shared nodes in between + i's
+        // bases in the last shared node. The merge then has to agree with the sequence (>= 80% of the compared
+        // columns, damage tolerated); before, the overlap was guessed and merged without any check.
+        std::vector<std::pair<int, int>> ordered; // (path order, node id)
+        {
+            std::unordered_set<int> seen;
+            for (int id : commonNodeIds) {
+                if (!seen.insert(id).second) continue;
+                auto it = nodeSequenceMap.find(id);
+                if (it == nodeSequenceMap.end()) return std::nullopt; // shared node not on the reference path
+                ordered.push_back({std::get<2>(it->second), id});
             }
         }
+        std::sort(ordered.begin(), ordered.end());
+        const std::string& firstSeq = std::get<0>(nodeSequenceMap.at(ordered.front().second));
+        const std::string& lastSeq = std::get<0>(nodeSequenceMap.at(ordered.back().second));
+        const size_t q = anchorPrefixInNodeSuffix(s_j, firstSeq);
+        const size_t p = anchorSuffixInNodePrefix(s_i, lastSeq);
+        if (p == 0 || q == 0) return std::nullopt;
+        long forced = 0;
+        if (ordered.size() == 1) {
+            forced = static_cast<long>(p) + static_cast<long>(q) - static_cast<long>(firstSeq.size());
+        } else {
+            forced = static_cast<long>(p) + static_cast<long>(q);
+            for (size_t k = 1; k + 1 < ordered.size(); ++k) {
+                forced += static_cast<long>(std::get<1>(nodeSequenceMap.at(ordered[k].second)));
+            }
+        }
+        if (forced <= 0) return std::nullopt;
+        const size_t forcedOverlapLength = static_cast<size_t>(forced);
 
         // Returning contig_i here (or letting mergeContigs reject an overlap longer than contig_j, which also
         // returns contig_i) made the caller mark contig_j as merged, silently dropping it. Do not merge instead.
         if (forcedOverlapLength >= s_i.size() || forcedOverlapLength > s_j.size()) {
+            return std::nullopt;
+        }
+        if (!overlapAgrees(s_i, s_j, forcedOverlapLength, 0.8)) {
             return std::nullopt;
         }
 
@@ -3568,7 +3245,9 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
   string tmpdir = "/tmp/";
   bool sbdirspecified = false;
   bool specifiedDeam = false;
-  string sbdir = getFullPath(cwdProg+"../share/vgan/keelime_dir/");
+  // Default keelime_dir is resolved after option parsing and only if --keelime_dir was not given (getFullPath
+  // throws when the directory does not exist, which used to abort runs that pointed --keelime_dir elsewhere).
+  string sbdir;
   string dbprefixS = "keelime_db";
   string outputfilename = "keeOut";
   bool dbprefixFound = false; 
@@ -3586,6 +3265,9 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
   string mode = "normal";
   bool callFromPosterior = false; // --call-from counts|posterior
   int covBase = 1;
+  int minReadLen = 26;      // --min-len: reads shorter than this are ignored (was hard-coded: > 25 bp)
+  int minMapq = 0;          // --min-mapq: minimum giraffe mapping quality (no filter before)
+  double minIdentity = 0.0; // --min-identity: alignments with identity <= this are ignored (was: identity != 0)
 
     string deam5pfreqE;
     string deam3pfreqE;
@@ -3734,6 +3416,16 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     else if(opt == "-c" || opt == "--coverageBase"){
         covBase = parseInt(i);
     }
+    else if(opt == "--min-len"){
+        minReadLen = parseInt(i);
+    }
+    else if(opt == "--min-mapq"){
+        minMapq = parseInt(i);
+    }
+    else if(opt == "--min-identity"){
+        const string v = needValue(i);
+        try { minIdentity = stod(v); } catch (const std::exception&) { throw runtime_error("[keelime] --min-identity expects a number, got '" + v + "'"); }
+    }
     else if(opt == "--verbose" || opt == "-v"){
         verbose_ = true;
     }
@@ -3762,6 +3454,10 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
         throw runtime_error("[keelime] No input: give reads with -fq1 (and optionally -fq2) or a GAM with -g");
     }
     if (samplename.empty()) samplename = "sample";
+    if (!sbdirspecified) {
+        sbdir = getFullPath(cwdProg + "../share/vgan/keelime_dir/");
+        if (sbdir.empty() || sbdir.back() != '/') sbdir += '/';
+    }
 
 
     Euka ek;
@@ -3783,9 +3479,31 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     }else{
         cerr << "[keelime] Warning: No damage profiles provided. Assuming no ancient damage has occured." << endl;
     }
-    cerr << "[keelime] running in " << mode << " assembly mode, calling from " << (callFromPosterior ? "posterior" : "counts") << "." << endl;
+    cerr << "[keelime] running in " << mode << " assembly mode, calling from " << (callFromPosterior ? "posterior" : (specifiedDeam ? "damage-aware counts" : "counts")) << "." << endl;
     Damage dmg;
     dmg.initDeamProbabilities(deam5pfreqE,deam3pfreqE);
+    gAgreementCounts = specifiedDeam;
+    if (specifiedDeam) {
+        // Damage window = number of explicit rows (read positions) in the profiles whose largest substitution
+        // frequency is > 1%, at least 5 (the old fixed value) and at most 15. The profile's last row is reused for
+        // the rest of the read by Damage, so only the explicit rows describe the damage at the read ends.
+        auto profRows = [](const std::string& f) {
+            std::ifstream in(f);
+            std::string line;
+            int rows = 0, n = 0;
+            while (std::getline(in, line)) {
+                if (line.empty() || std::isalpha(static_cast<unsigned char>(line[0]))) continue; // header
+                ++n;
+                std::istringstream ss(line);
+                double v, mx = 0.0;
+                while (ss >> v) mx = std::max(mx, v);
+                if (mx > 0.01) rows = n;
+            }
+            return rows;
+        };
+        damageWindow_ = std::min(15, std::max(5, std::max(profRows(deam5pfreqE), profRows(deam3pfreqE))));
+        cerr << "[keelime] Damage window at read ends: " << damageWindow_ << " bases." << endl;
+    }
 
     if (!dbprefixFound){
         throw runtime_error("No database specified. Please choose a taxon of interest and specify it with the --dbprefix option. You can create a graph for you taxon of interested by using the make_graph_files.sh script.");
@@ -3823,7 +3541,7 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     cerr << "Reading in variation graph ..." << endl;
 
 
-    auto [nodevector, minid, graph, node_path_matrix, path_names] = ek.readPathHandleGraph(ogfilename, 1, gbwtfilename, dbprefixS, clade_vec);
+    auto [nodevector, minid, graph, node_path_matrix, path_names] = ek.readPathHandleGraph(ogfilename, 1, gbwtfilename, dbprefixS, clade_vec, false); // keelime never uses the node x path matrix (needs the GBWT)
     if (nodevector.empty()) {
     throw std::runtime_error("Error: The nodevector is empty. Unable to proceed.");
     }
@@ -3871,8 +3589,15 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
         if (childStatus != 0) {
             std::ofstream unblock(fifo_A); // make sure the parent's open() of the FIFO returns (it then sees EOF)
         }
-        exit(childStatus);
+        std::cerr.flush(); std::cout.flush();
+        _exit(childStatus); // not exit(): the forked copy must not run the parent's atexit handlers / static destructors
     }
+
+    // If anything below throws before the mapping child has been reaped, stop the child and remove the FIFO
+    // (the child used to stay blocked on opening the FIFO forever, and the FIFO was left in -z).
+    GraphData new_graph_data;
+    std::vector<frags> sequences;
+    try {
 
     ////// EXTRACTING GRAPH INFORMATION //////
     int startNode = cladeStartNode;
@@ -3888,7 +3613,6 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     }
 
 
-    GraphData new_graph_data;
     reindex_odgi_graph(graph, new_graph_data, startNode, endNode);
     
 
@@ -3900,8 +3624,6 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
 
     cerr << "Analysing data" << endl;
 
-    std::vector<frags> sequences;
-
     // Default base quality for GAMs without (or with mismatched) per-base qualities. Warned about once.
     const int DEFAULT_BASEQ = 30;
     bool warnedNoQual = false;
@@ -3910,7 +3632,8 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
 
     for (; iter.has_current(); iter.advance()) {
         const vg::Alignment& a = *iter;
-        if (a.identity() != 0 && a.sequence().size() > 25 && a.path().mapping_size() > 0) {
+        if (a.identity() > minIdentity && a.sequence().size() >= static_cast<size_t>(std::max(0, minReadLen))
+            && a.mapping_quality() >= minMapq && a.path().mapping_size() > 0) {
             std::vector<int> nodeIDs;
             std::vector<int> offsets;
             std::vector<int> baseQ;
@@ -4085,6 +3808,13 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
         }
     }
     gam_file.close();
+    } catch (...) {
+        kill(pid1, SIGTERM);
+        int st = 0;
+        while (waitpid(pid1, &st, 0) == -1 && errno == EINTR) {}
+        remove(fifo_A);
+        throw;
+    }
 
     // The mapping child has finished writing (EOF on the FIFO): reap it, check it, remove the FIFO.
     {
@@ -4112,7 +3842,9 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
 
 
     if (sequences.empty()) {
-    throw std::runtime_error("Error: No reads are mapped. Unable to proceed.");
+        // Clean exit (code 1, no consensus written) instead of an uncaught exception (abort, exit code 134).
+        cerr << "[keelime] No reads are mapped to " << dbprefixS << " (after filtering); no consensus written." << endl;
+        return 1;
     }
     cerr << "Building overlap graph ..." << endl; 
     int n = sequences.size(); 
@@ -4125,7 +3857,7 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     pair<unordered_map<int,vector<int>>, int> density_vec = initial_overlap(sequences, new_graph_data.node_depths);
 
     // FIND INITIAL OVERLAPS 
-    find_overlaps(sequences, lenMin, g, overlap_map, density_vec.first, scoreMin, density_vec.second, lenMin, specifiedDeam);
+    find_overlaps(sequences, lenMin, g, overlap_map, density_vec.first, scoreMin, density_vec.second, lenMin, specifiedDeam, n_threads);
     if (verbose_) g.print_adjacency_list(); // was printed unconditionally to stdout
     cerr << "... done!" << endl;
     cerr << "Building contigs ..." << endl;
@@ -4161,24 +3893,23 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     });
     
 
-    std::vector<std::pair<int, size_t>> nodeLengths2;
-    std::map<int, std::tuple<std::string, size_t, int>> nodeSequenceMap2; 
-
-    // Iterate over all paths in the graph
-    graph.for_each_path_handle([&](const path_handle_t& path_handle) {
-        int order = 0; // Start numbering from 0 for each path
-        nid_t last_node_id = 0; // Initialize to zero or an appropriate invalid value
-        
-        graph.for_each_step_in_path(path_handle, [&](const step_handle_t& step) {
-            handle_t handle = graph.get_handle_of_step(step);
-            nid_t node_id = graph.get_id(handle);
-
-            std::string node_sequence = graph.get_sequence(handle);
-            size_t node_length = node_sequence.length();
-            nodeSequenceMap2[node_id] = std::make_tuple(node_sequence, node_length, order); // Store sequence, length, and order
-            nodeLengths2.push_back({node_id, node_length});
-
-            order++; // Increment order for the next node
+    // Sequences of every node on any path, for the contig merging. The order field is the REFERENCE path order:
+    // nodes of the -p path keep their own order, a node only on other paths gets the order of the last reference
+    // node before it on that path. (It used to hold the order on whichever path visited the node last, so contigs
+    // starting off the reference path were ordered by an arbitrary path, and every step copied its sequence.)
+    std::map<int, std::tuple<std::string, size_t, int>> nodeSequenceMap2 = nodeSequenceMap;
+    graph.for_each_path_handle([&](const path_handle_t& ph) {
+        if (ph == path_handle) return;
+        int lastRefOrder = 0;
+        graph.for_each_step_in_path(ph, [&](const step_handle_t& step) {
+            const nid_t node_id = graph.get_id(graph.get_handle_of_step(step));
+            auto it = nodeSequenceMap2.find(node_id);
+            if (it != nodeSequenceMap2.end()) {
+                if (nodeSequenceMap.count(node_id)) lastRefOrder = std::get<2>(it->second);
+                return;
+            }
+            const std::string seqf = graph.get_sequence(graph.get_handle(node_id, false));
+            nodeSequenceMap2.emplace(node_id, std::make_tuple(seqf, seqf.size(), lastRefOrder));
         });
     });
 
@@ -4199,12 +3930,6 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     } while (changesMade);
 
 
-    if (!mergedContigs.empty()) {
-        const auto& finalContig = mergedContigs[0];
-        const auto& finalScoringMatrix = std::get<1>(finalContig);
-		const auto& finalCountMatrix = get<4>(finalContig);
-    
-    }
     cerr << "... done!" << endl;
    /////////////////// ORDERING CONTIGS ////////////////////////
     std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, std::pair<bool, int>>> orderedContigs;
@@ -4354,12 +4079,15 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
 
     // Start coordinate of `cseq` on the path, searched in [anchor - |cseq|, anchor + anchorLen].
     // Returns the anchor node's start when no placement with >= 8 compared bases and <= 20% mismatches exists.
-    auto placeContig = [&](const std::string& cseq, size_t anchor, size_t anchorLen) -> size_t {
-        const size_t K = std::min<size_t>(cseq.size(), 32);
+    // First with the contig's first 32 bases (<= 20% mismatches); if that fails, e.g. against a divergent
+    // reference, again with its first 100 bases (<= 30%), which is less likely to be ambiguous. Only if both fail
+    // does the contig go to its first path node's start (the old code tried only the first variant).
+    auto placeWith = [&](const std::string& cseq, size_t anchor, size_t anchorLen, size_t Kmax, double& bestFrac) -> size_t {
+        const size_t K = std::min<size_t>(cseq.size(), Kmax);
         const size_t lo = anchor - std::min(anchor, cseq.size());
         const size_t hi = std::min(pathSeq.size(), anchor + anchorLen);
         size_t bestP = anchor;
-        double bestFrac = 2.0;
+        bestFrac = 2.0;
         size_t bestDist = std::numeric_limits<size_t>::max();
         for (size_t P = lo; P < hi; ++P) {
             size_t compared = 0, mism = 0, ref = P;
@@ -4376,14 +4104,51 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
                 bestFrac = frac; bestP = P; bestDist = dist;
             }
         }
-        if (bestFrac > 0.20) {
-            if (verbose_) std::cerr << "[keelime] No reliable placement for a contig of length " << cseq.size() << "; using its first path node's start " << anchor << "\n";
-            return anchor;
-        }
         return bestP;
     };
+    auto placeContig = [&](const std::string& cseq, size_t anchor, size_t anchorLen) -> size_t {
+        double frac = 2.0;
+        size_t P = placeWith(cseq, anchor, anchorLen, 32, frac);
+        if (frac <= 0.20) return P;
+        if (cseq.size() > 32) {
+            P = placeWith(cseq, anchor, anchorLen, 100, frac);
+            if (frac <= 0.30) return P;
+        }
+        if (verbose_) std::cerr << "[keelime] No reliable placement for a contig of length " << cseq.size() << "; using its first path node's start " << anchor << "\n";
+        return anchor;
+    };
 
-    size_t refPos = 0; // reference coordinate reached so far (== fasta.size() without -uR)
+    // Reference coordinate where a placed contig ends. A contig's length is not its reference span: inserted
+    // bases (and soft-clipped read ends) add columns that consume no reference base, deletion columns are present
+    // as '-'. So the end is found the same way as the start, by placing the contig's last bases near start+length;
+    // without a reliable placement it falls back to start+length (the old behaviour for every contig).
+    auto placeContigEnd = [&](const std::string& cseq, size_t P) -> size_t {
+        const size_t K = std::min<size_t>(cseq.size(), 32);
+        const size_t expEnd = P + cseq.size();
+        if (K < 8 || cseq.size() <= K) return expEnd;
+        const size_t slack = std::max<size_t>(30, cseq.size() / 20);
+        const size_t center = expEnd - K;
+        const size_t lo = (center > slack) ? center - slack : 0;
+        const size_t hi = std::min(pathSeq.size(), center + slack + 1);
+        size_t bestS = center; double bestFrac = 2.0; size_t bestDist = std::numeric_limits<size_t>::max();
+        for (size_t S = std::max(lo, P); S < hi; ++S) {
+            size_t compared = 0, mism = 0, ref = S;
+            for (size_t k = cseq.size() - K; k < cseq.size() && ref < pathSeq.size(); ++k, ++ref) {
+                const char cb = cseq[k];
+                if (cb == 'N' || cb == '-') continue;
+                ++compared;
+                if (!basesMatchWithDamage(cb, pathSeq[ref])) ++mism;
+            }
+            if (compared < 8) continue;
+            const double frac = static_cast<double>(mism) / compared;
+            const size_t dist = (S > center) ? S - center : center - S;
+            if (frac < bestFrac || (frac == bestFrac && dist < bestDist)) { bestFrac = frac; bestS = S; bestDist = dist; }
+        }
+        return (bestFrac <= 0.20) ? bestS + K : expEnd;
+    };
+
+    size_t refPos = 0; // reference coordinate reached so far
+    size_t lastContigStart = 0; // fasta column where the last placed contig started
     size_t placedContigs = 0;
     for (size_t n = 0; n < nodeLengths.size(); ++n) {
         const int key = nodeLengths[n].first;
@@ -4412,19 +4177,33 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
             appendNs(P - refPos);
         } else if (P < refPos) {
             // Overlaps what is already in the consensus (it did not merge with the previous contig): keep the
-            // earlier calls and drop this contig's overlapping prefix instead of duplicating sequence.
-            skip = refPos - P;
-            if (skip >= cseq.size()) {
-                if (verbose_) std::cerr << "[keelime] Contig " << ci + 1 << " lies entirely inside the consensus already; skipped\n";
-                continue;
+            // earlier calls and do not write this contig's overlapping prefix again. The overlap is at most what
+            // the previous contig wrote (refPos is a reference coordinate, fasta columns can differ by indels).
+            skip = std::min(refPos - P, fasta.size() - lastContigStart);
+        }
+        // The overlapping part is not written again, but its reads still count for the columns it covers (also when
+        // the whole contig lies inside the consensus already).
+        const size_t nShared = std::min(skip, cseq.size());
+        if (nShared > 0 && fasta.size() >= skip) {
+            const auto& cscores = std::get<1>(*it_contig);
+            const auto& ccounts = std::get<4>(*it_contig);
+            const size_t base = fasta.size() - skip;
+            for (size_t k = 0; k < nShared; ++k) {
+                if (k < cscores.size()) addLogTerms(finalScoringMatrix[base + k], cscores[k]);
+                if (k < ccounts.size()) for (const auto& [b, c] : ccounts[k]) finalCountMatrix[base + k][b] += c;
             }
         }
+        if (skip >= cseq.size()) {
+            if (verbose_) std::cerr << "[keelime] Contig " << ci + 1 << " lies entirely inside the consensus already; its reads were added to those columns\n";
+            continue;
+        }
+        lastContigStart = fasta.size();
         appendContig(*it_contig, skip);
-        refPos = std::max(refPos, P + cseq.size());
+        refPos = std::max(refPos, placeContigEnd(cseq, P));
         ++placedContigs;
     }
-    if (!unknownRef && fasta.size() < pathSeq.size()) {
-        appendNs(pathSeq.size() - fasta.size()); // uncovered tail of the reference path
+    if (!unknownRef && refPos < pathSeq.size()) {
+        appendNs(pathSeq.size() - refPos); // uncovered tail of the reference path
     }
 
     // -uC: contigs that could not be placed on the path, appended after a single 'N' each
@@ -4461,6 +4240,11 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
             int readCount = 0; // reads (incl. deletions) at this column, for -c
             for (char b : {'A', 'C', 'G', 'T', '-'}) { auto it = cnt.find(b); if (it != cnt.end()) readCount += std::max(0, it->second); }
             called = callBaseFromPosterior(logTerms, readCount, mode, covBase);
+        } else if (specifiedDeam) {
+            // damage-aware soft counts (see readLogTerms); -c is checked on the plain read count
+            int readCount = 0;
+            for (char b : {'A', 'C', 'G', 'T', '-'}) { auto it = cnt.find(b); if (it != cnt.end()) readCount += std::max(0, it->second); }
+            called = callBaseFromSoftCounts(logTerms, readCount, mode, covBase);
         } else {
             called = callBaseFromCounts(cnt, mode, covBase);
         }
@@ -4478,7 +4262,7 @@ const int assembly::run(int argc, char *argv[] , const string & cwdProg)
     std::cerr << "... consensus sequence saved to " << outputfilename + "Consensus.fa.gz" << std::endl;
     std::string cons = outputfilename + "Consensus.fa";
     const std::string consHeader = "keelime_consensus_" + dbprefixS + " sample=" + samplename + " path=" + pathName + " mode=" + mode
-                                   + " call_from=" + (callFromPosterior ? "posterior" : "counts");
+                                   + " call_from=" + (callFromPosterior ? "posterior" : (specifiedDeam ? "damage_aware_counts" : "counts"));
     saveToFastaGz(consensus, cons, consHeader);
     std::string scores = outputfilename + "ProbabilityMatrix.tsv";
 	string counts = outputfilename + "CountMatrix.tsv";

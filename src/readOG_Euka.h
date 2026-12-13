@@ -134,5 +134,6 @@ tuple<vector<NodeInfo *>, int, bdsg::HashGraph,vector<vector<bool>>, vector<stri
     
 
 
-   return make_tuple(nodevector, minid, graph, node_path_matrix, pathNames);
+   // moved, not copied: the HashGraph and the matrix can be large
+   return make_tuple(std::move(nodevector), minid, std::move(graph), std::move(node_path_matrix), std::move(pathNames));
 }

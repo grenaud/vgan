@@ -45,7 +45,11 @@ OUT_DIR="${OUT_DIR:-$DB_DIR}"
 CLADE_FILE="$DB_DIR/soibean_db.clade"
 DB_OG="$DB_DIR/soibean_db.og"
 
-[[ -f "$CLADE_FILE" ]] || { echo "Error: $CLADE_FILE not found." >&2; exit 1; }
+if [[ ! -f "$CLADE_FILE" ]]; then
+    echo "soibean_db.clade not found in $DB_DIR. Downloading..."
+    wget -O "$CLADE_FILE" https://raw.githubusercontent.com/grenaud/vgan/main/share/vgan/soibean_dir/soibean_db.clade \
+        || { rm -f "$CLADE_FILE"; echo "Error: could not download $CLADE_FILE." >&2; exit 1; }
+fi
 
 if [[ "$TAXON" == "taxa" ]]; then
     awk '{print $2}' "$CLADE_FILE"

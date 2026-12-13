@@ -7,6 +7,27 @@
 //#define DEBUGGIRAFFE
 using namespace vg;
 
+// Read k and w from a gbwtgraph minimizer index header (MinimizerHeader: uint32 tag, uint32 version, uint64 k,
+// uint64 w_or_s, ..., uint64 flags). Same layout in the vg v1.44 (version 8) and v1.76 (version 11) files.
+// Returns false (k/w untouched) if the file is missing, not a minimizer index, built with syncmers, or implausible.
+static bool read_minimizer_kw(const string &path, size_t &k, size_t &w) {
+    ifstream in(path, ios::binary);
+    if (!in) { return false; }
+    std::uint32_t tag = 0, version = 0;
+    std::uint64_t hk = 0, hw = 0, skip[5], flags = 0;
+    in.read(reinterpret_cast<char*>(&tag), sizeof(tag));
+    in.read(reinterpret_cast<char*>(&version), sizeof(version));
+    in.read(reinterpret_cast<char*>(&hk), sizeof(hk));
+    in.read(reinterpret_cast<char*>(&hw), sizeof(hw));
+    in.read(reinterpret_cast<char*>(skip), sizeof(skip));   // keys, unused, capacity, values, unique
+    in.read(reinterpret_cast<char*>(&flags), sizeof(flags));
+    if (!in || tag != 0x31513151) { return false; }
+    if (flags & 0x0100) { return false; }                     // FLAG_SYNCMERS: w_or_s is s, not w
+    if (hk < 1 || hk > 31 || hw < 1 || hw > 255) { return false; }
+    k = hk; w = hw;
+    return true;
+}
+
 const char get_dummy_qual_score(double &background_error_prob)             {
     // Given a background error probability, return a dummy quality score for the artificial FASTQ reads
     string illumina_encodings = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHI";
@@ -51,8 +72,18 @@ void Euka::map_giraffe(string fastq1filename, string fastq2filename, const int n
     // these here (IndexingParameters is a plain public static struct, safe
     // to set before any in-process giraffe invocation) restores that
     // sensitivity without needing a CLI flag vg doesn't provide.
-    IndexingParameters::short_read_minimizer_k = 20;
-    IndexingParameters::short_read_minimizer_w = 10;
+    //
+    // [KEELIME FIX] The k/w now come from the header of the minimizer file actually given (-M <prefix> ->
+    // <prefix>.min), so the old sensitive/recommended/conservative files (<db>.sen/.rec/.con.min, k10w3 / k17w8 /
+    // k20w10) select their own parameters again. The default <dbprefix>.min files of euka/soibean are k20/w10, so
+    // their behaviour is unchanged; 20/10 also remains the fallback if the header cannot be read.
+    size_t mk = 20, mw = 10;
+    if (!read_minimizer_kw(minimizer_to_use, mk, mw)) {
+        cerr << "[vgan] Warning: could not read k/w from " << minimizer_to_use << "; using k=20, w=10" << endl;
+    }
+    IndexingParameters::short_read_minimizer_k = mk;
+    IndexingParameters::short_read_minimizer_w = mw;
+    cerr << "Minimizer parameters for giraffe: k=" << mk << ", w=" << mw << " (from " << minimizer_to_use << ")" << endl;
 
     // [EUKA FIX] giraffe caches the rebuilt minimizer/zipcode index next to the graph as
     // <prefix>.shortread.withzip.min / <prefix>.shortread.zipcodes. Re-loading that cache in a later run trips

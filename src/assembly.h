@@ -148,6 +148,16 @@ private:
     // reckless = unique majority, normal = >= 65%, strict = >= 90%; ties, failures and total < minCov give 'N'.
     // May return '-' (deletion wins); callers decide what to do with it.
     char callBaseFromCounts(const std::unordered_map<char, int>& counts, const std::string& mode, int minCov) const;
+    static void syncRY(const std::string& seq, std::string& ry);
+    static size_t uniqueExactPlacement(const std::string& outer, const std::string& inner);
+    bool overlapConsistent(const std::string& a, size_t aStart, const std::string& b, size_t bStart, size_t L) const;
+    static bool isRYMatchC(char a, char b);
+    // read-end columns treated as damage-prone (RY space, relaxed overlap checks); from the damage profile
+    int damageWindow_ = 5;
+    char callContigBase(const std::unordered_map<char, int>& counts, char current) const;
+    size_t anchorSuffixInNodePrefix(const std::string& contig, const std::string& node);
+    size_t anchorPrefixInNodeSuffix(const std::string& contig, const std::string& node);
+    bool overlapAgrees(const std::string& left, const std::string& right, size_t ov, double minFrac);
     void reindex_odgi_graph(bdsg::HashGraph& graph, GraphData& new_graph_data, int startNode, int endNode);
     void writeContigsToFasta(const std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, pair<bool, int>>>& contigs, const std::string& filename, const std::string& namePrefix);
     void saveToFastaGz(const std::string& fasta, const std::string& filename, const std::string& header);
@@ -156,10 +166,9 @@ private:
     bool isRYMatch(char a, char b);
     bool basesMatchWithDamage(char a, char b);
 	void convertToRYmerSpace(std::vector<frags>& reads);
-    int calculateMinOverlapLength(int numberOfReads,int averNumber);
     double calculate_match_score(char a, char b);
     pair<unordered_map<int,vector<int>>, int> initial_overlap(const std::vector<frags>& reads,  const std::unordered_map<uint64_t, uint64_t>& node_depths);
-	void find_overlaps(const std::vector<frags>& reads, int min_overlap_length, GraphAss& g, std::map<std::pair<int, int>, OverlapResult>& overlap_map, std::unordered_map<int, std::vector<int>> density_map, int min_score, int averNumber, int lenMin, bool specifiedDeam);
+	void find_overlaps(const std::vector<frags>& reads, int min_overlap_length, GraphAss& g, std::map<std::pair<int, int>, OverlapResult>& overlap_map, const std::unordered_map<int, std::vector<int>>& density_map, int min_score, int averNumber, int lenMin, bool specifiedDeam, int n_threads = 1);
 	std::string merge_sequences(const std::string& a, const std::string& b, int overlap_length);
 
     std::vector<int> sortOverlapsByScore(int vertex, const GraphAss& graph, const std::map<std::pair<int, int>, OverlapResult>& overlap_map);
@@ -173,6 +182,7 @@ private:
     static bool logTermsPosterior(const std::unordered_map<char, double>& logTerms, std::array<double, 5>& post);
     // Same --mode rule as callBaseFromCounts, applied to posterior probabilities; minCov checked on readCount.
     char callBaseFromPosterior(const std::unordered_map<char, double>& logTerms, int readCount, const std::string& mode, int minCov) const;
+    char callBaseFromSoftCounts(const std::unordered_map<char, double>& row, int readCount, const std::string& mode, int minCov) const;
     void updateCountMatrix(std::vector<std::unordered_map<char, int>>& countMatrix,
                                  const std::string& contig,
                                  const std::string& newSeq,
@@ -181,7 +191,7 @@ private:
     const std::vector<std::array<double, 5>>& probReadPostDamage);
     std::vector<std::unordered_map<char, int>> createCountMatrix(const std::string& contig, const std::vector<std::array<int, 5>>& countReads);
     void adjustFinalCut(pair<bool, int>& finalcut, const pair<bool, int>& neighborCut);
-    std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, pair<bool, int>>> mergeAllPaths(const GraphAss& graph, const std::map<std::pair<int, int>, OverlapResult>& overlap_map, const std::vector<frags>& reads, int min_overlap_length, bool specifiedDeam, bool minimeta, GraphData new_graph_data, int lenMin); 
+    std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, std::string, std::vector<std::unordered_map<char, int>>, pair<bool, int>>> mergeAllPaths(const GraphAss& graph, const std::map<std::pair<int, int>, OverlapResult>& overlap_map, const std::vector<frags>& reads, int min_overlap_length, bool specifiedDeam, bool minimeta, const GraphData& new_graph_data, int lenMin); 
     //std::vector<std::pair<int, int>> findPartialOverlappingContigs(const std::vector<std::tuple<std::string, std::vector<std::unordered_map<char, double>>, std::vector<int>, string>>& contigs);
     bool isSubset(const std::string& a, const std::vector<int>& aNodeIds,
                         const std::string& b, const std::vector<int>& bNodeIds,

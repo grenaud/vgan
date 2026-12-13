@@ -147,7 +147,12 @@ int main(int argc, char *argv[]) {
     const string cwdProg=getCWD(argv[0]);
         argv++;
         argc--;
-        return assembly_.run(argc, argv, cwdProg);
+        try {
+            return assembly_.run(argc, argv, cwdProg);
+        } catch (const std::exception& e) {
+            cerr << "[keelime] Error: " << e.what() << endl;
+            return 1;
+        }
 
     }
 

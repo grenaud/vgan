@@ -100,9 +100,14 @@ vg convert -a "$P.vg" > "$P.og"
 vg gbwt -x "$P.og" -E -o "$P.gbwt"
 vg gbwt -x "$P.og" -E --gbz-format -g "$P.giraffe.gbz"
 vg index -t "$THREADS" -j "$P.dist" "$P.giraffe.gbz"
-# soibean's default -M is <prefix>.min. giraffe rebuilds the minimizers with k=20/w=10 at run time anyway (see
-# vgan CLAUDE.md), so the old .con/.rec/.sen.min variants are no longer built.
+# Default -M is <prefix>.min (k20/w10). giraffe rebuilds its zipcode index at run time with the k/w read from the
+# header of the -M file, so the three variants select their own sensitivity: -M <prefix>.sen (k10/w3, sensitive),
+# -M <prefix>.rec (k17/w8), -M <prefix>.con (k20/w10, conservative = default).
 vg minimizer -t "$THREADS" -k 20 -w 10 -d "$P.dist" -o "$P.min" "$P.giraffe.gbz"
+for kw in sen:10:3 rec:17:8 con:20:10; do
+    IFS=: read -r n k w <<< "$kw"
+    vg minimizer -t "$THREADS" -k "$k" -w "$w" -d "$P.dist" -o "$P.$n.min" "$P.giraffe.gbz"
+done
 
 # 6. checks: every tree node (tips + N<i><prefix>) is exactly one graph path and vice versa
 python - "$OUT/tree_dir/${prefix}.new.dnd" <(vg paths -L -x "$P.og") <<'EOF'
@@ -126,5 +131,5 @@ awk -v p="$prefix" '$1!=p' "$BF" > "$BF.tmp"
 echo "$prefix $fA $fC $fG $fT" >> "$BF.tmp"; mv "$BF.tmp" "$BF"
 
 cd "$OUT"; [[ $KEEP -eq 1 ]] || rm -rf "$W"
-echo "[$prefix] done: $P.{vg,og,gbwt,giraffe.gbz,dist,min}, tree_dir/${prefix}.new.dnd, soibean_db.baseFreq"
+echo "[$prefix] done: $P.{vg,og,gbwt,giraffe.gbz,dist,min,sen.min,rec.min,con.min}, tree_dir/${prefix}.new.dnd, soibean_db.baseFreq"
 echo "Run: vgan soibean --soibean_dir $OUT/ --tree_dir $OUT/tree_dir/ --dbprefix $prefix ..."
