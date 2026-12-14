@@ -112,6 +112,24 @@ inline Obs obs_of_key(uint32_t k) {
 // Fills Pileup::ooff / otype / tkey (called by build_pileup; call again if cols are changed).
 void index_observation_types(Pileup &P);
 
+// ---- path-independent indel layout (endogenous consensus only) --------------------------------------------------
+// The pileup puts a read's bases on the columns of the graph path the read was aligned to. Paths that cross the same indel can put the same
+// sequence on different columns: an alternative chain is projected left-justified onto the reference interval it bypasses, while other paths
+// carry the length difference elsewhere (e.g. at a placeholder column of the alignment). Reads with the same sequence then disagree column by
+// column, and the per-column calls can combine the base that one group of reads puts on a column with the base that another group puts on the
+// next column. The result is an insertion that no read carries (rCRS 192.1 and the AC repeat at 513). harmonize_indel_layout re-places every read on one
+// canonical layout within each window of columns with indel evidence (a read gap away from the read ends, or an insertion). The read's bases in
+// the window are aligned to the frame's reference sequence there (placeholder columns, N, are free to skip and the read's extra bases go on
+// them before they become insertions; a run of gaps costs an opening penalty, so a substitution is not rewritten as a deletion plus an
+// insertion; ties put gaps leftmost), so the layout of a read that spans the window depends on its sequence, not on its graph path. A read
+// that starts or ends inside the window is aligned to the best fitting gap pattern of the spanning reads (or of the re-laid priors), with no
+// insertion within 5 bases of its end. Reads whose layout is already canonical are left untouched. The per-column sequences in `seqs`
+// (haplotype priors; '-' = the haplotype lacks the column, any other character occupies it) are laid out again in the same windows in the
+// same way. A window longer than 120 columns is split by raising the evidence threshold (windows_split); one that cannot be split is left as
+// built (windows_too_long). Pileup::n_obs is left as built. Used by the consensus stage only (after every estimate).
+struct IndelLayoutStats { int windows = 0, windows_changed = 0, windows_too_long = 0, windows_split = 0; long reads_changed = 0; };
+IndelLayoutStats harmonize_indel_layout(Pileup &P, const std::vector<std::string *> &seqs);
+
 // Pile up all mapped reads of the GAM on the frame's columns.
 Pileup build_pileup(const std::string &gam_file, const bdsg::HashGraph &graph, const ColumnFrame &frame, unsigned min_len, unsigned min_mapq);
 

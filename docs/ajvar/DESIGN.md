@@ -239,3 +239,146 @@ counts in `_summary.tsv`, so other rules were evaluated offline, and an adversar
   "minority endogenous means uncertain". A reverse swap (modern majority reported as endogenous) is not detected and has no test case; runs without a
   two-genome fit (`not_tested`) are never flagged, even simulations at 98-100 % contamination reported at ~5 % (there only `no_information` warns).
 
+## Consensus: one indel layout for every read (2026-12-14)
+
+**Problem.** In 28 of the 119 Emp samples compared with AmtDB, the PHRED-30 consensus was one base longer than rCRS after position 192 (24 with >= 90 %
+of the spanning reads at rCRS length), and in some samples it also carried an extra C in the AC repeat at 513. In the simulations the same
+two loci produced the only insertion errors at >= 8x (D4a1d and L2 at 193, T2a1 and L2 in 514-523). No read carries these insertions.
+
+**Root cause.** The pileup puts a read's bases on the frame columns of the graph path the read was aligned to. Alignment column 193
+(rCRS 192.1) is a placeholder: the PhyloTree tips are N there, and about half of the reconstructed ancestors carry a base, so the graph has paths
+through an A at 193 and paths through the N node. An alternative chain is projected left-justified on the reference interval it bypasses,
+while other paths place the length difference at the placeholder. Reads with one and the same sequence therefore came in two layouts. In DA11, 29
+reads were `-ACTT` at columns 193-197 and 24 were `ACTT-`. The column calls are independent and the gap emission is asymmetric
+(P(base | gap allele) = 0.0025, P(gap | base allele) = 0.01, gap prior 1e-4). So column 193 was called A from the second group and column 197 T
+from the first: one A too many at PHRED 93. The 513 repeat (placeholder columns 518-519) and homopolymers such as 249delA (DA11: 43 reads with the
+gap at 244, 14 at 249) behave in the same way.
+
+**Fix** (`harmonize_indel_layout`, `AjvarPileup.cpp`; called in `consensus_stage` after every estimate):
+- **Windows.** Columns with indel evidence (a read gap >= 5 bases from the read ends, or an insertion) within 8 columns of each other form a
+  window, padded by 4 columns. A window longer than 120 columns (possible at high coverage, where scattered indel noise can chain the clusters)
+  is clustered again counting only columns with at least 2, 4, 8 ... evidence observations, until its parts fit; one that cannot be split is
+  left as aligned. The log line `indel layout:` counts both.
+- **Reads that span the window.** The read's bases there (with its inserted bases) are aligned to the frame's reference sequence. Costs: a
+  base on a placeholder (N) column 1, a mismatch 2, a skipped base column 2, an inserted base 1, plus 1 for opening each run of skipped columns
+  or inserted bases; a skipped placeholder costs nothing and does not open or close a run. The read keeps the extra bases it carries as
+  aligned: as many insertions as before, except that an inserted base may instead go on a placeholder column (then a placeholder fill, 1, is
+  cheaper than an insertion, 2). So indels are moved, and a path that projects a base as an insertion and a path that puts it on a
+  placeholder give the same layout, but an indel is not rewritten as substitutions. The opening cost keeps a substitution from being rewritten
+  as a deletion plus an insertion, and keeps gap runs together. Ties put gaps leftmost.
+- **Reads that start or end inside the window.** These are aligned, with free ends, to whichever layout fits them best: the 8 most common gap
+  patterns of the spanning reads (each with the majority base of its reads per column, so that damage or errors do not split a pattern), then
+  the re-laid priors (a minority haplotype may have few spanning reads), then the reference. No insertion is placed among the first or last 5
+  bases of such a read (as `build_pileup`, which drops indels within 5 bases of a read end). Their placement in a repeat then agrees with reads
+  of their own haplotype; an earlier version aligned them to the reference or to the single most common layout, which broke ties the other way
+  and was wrong in L2 mix 45 (endogenous 514-515del, contaminant majority).
+- **Synthesized observations.** Moved bases keep their observation (quality, strand, distances to the read ends). A new gap or a base that was an
+  insertion gets the end distances of the read's next base, as in `build_pileup`.
+- **Priors.** The placed endogenous and contaminant haplotypes (the two priors) are laid out in the same way (no insertions; their
+  placeholder columns are N, so only real gaps move), so that reads and priors agree.
+- **What does not change.** Reads already in canonical layout are untouched. `Pileup::n_obs` (`pileup_mean_depth`) and every output written before the
+  replicates (damage by group, fragment lengths) use the pileup as built.
+
+**Tests** (`bench/scratch/v26_test/`, cached RPVG, `--no-mcmc`, `-t 2`, `--seed 7` for both grid_v25 and grid_v26, because the replicates are
+random without a seed). 20 runs: 12 simulated cells, the 4 runs of `v25_test`, DA11, DA124, DA227 and I10866.
+- **Estimates.** `_summary.tsv` is identical in all 20 runs apart from the `consensus` row. Against the stored unseeded results (v22, v25_test) the
+  estimates are the same; only the role-check fields introduced in grid_v24 differ.
+- **Spurious insertions removed.** Called extra base at 192.1: DA11, DA124, D4a1d mix 65 16x, L2 mix 80 32x. Called extra C at 513: DA124,
+  DA227, T2a1 mix 90 16x, T2a1 mix 25 32x. An extra N (an uncalled position that no read supports) is gone at 192.1 in I12033, I0122 and T2a1
+  mix 25 32x and at 513 in I0122. L2 mix 45 16x: the endogenous 514-515del, called at rCRS length before, is now called.
+- **True insertions kept.** I10866 (513 +CA, 377 reads) and RISE412 keep their insertions.
+- **Simulated cells against the truth.** The Q30 errors went from 1, 3, 1, 1, 2 to 0, 1, 0, 0, 1 (D4a1d 65 16x, L2 45 16x, T2a1 90 16x,
+  L2 80 32x, T2a1 25 32x). They are unchanged in the other 7 cells: the Chagyrskaya 8 303 poly-C deletion, the Denisova 21 6-bp
+  insertion, and single called bases inside N stretches at <= 15 % endogenous, none of them at 192 or 513. Q50 never got worse. Unfiltered: one more error in T2a1 mix 50 2x (106 -> 107), fewer or
+  equal in the others.
+- **Other changes, empirical.** Three homopolymer lengths moved: DA227 at 958 (6 C, as 22 of 30 spanning reads), DA11 at 16184-16193 (10 C,
+  the read majority) and I10866 at 303-315 (7 C, both spanning reads). In each case the new length is the one the spanning reads support.
+
+Binary of this step: md5 `fca0aee1fcb2a4c89ecc147e9315d9c2`, kept as `bench/scratch/grid_v26/bin_stepA/vgan`. `bench/scratch/grid_v26/bin/vgan`
+was rebuilt with the options of the next section (with them off, every output is the same).
+
+**Review fixes (2026-12-14, same day).** An independent review of the first version found: (1) with a fixed number of insertions and a skipped
+base costing as much as a mismatch, a read's substitution could tie with, and be rewritten as, a deletion plus an insertion (DA11 read 4698:
+C/T at 5566 became a gap and an inserted C); (2) reads starting or ending inside a window could get an insertion on their first or last base;
+(3) a path that projects a base as an insertion and a path that puts it on a placeholder still gave two layouts (I10866, 513 repeat: 5 reads
+with `CA` inserted after 517 and gaps at 518-519, the others filling 518-519); (4) partial reads saw only the 8 most common full layout strings,
+so damage variants could crowd out a minority haplotype; (5) windows over 120 columns were skipped. The costs, the placeholder conversion, the
+end rule, the gap-pattern candidates and the window split above are the fixes. Checks (`bench/scratch/v26_test/rev/`, same 20 seeded runs as
+above, compared with the step-A build):
+- **Estimates.** `_summary.tsv` identical in all 20 runs apart from the `consensus` row (and the four option rows of the next section). Wall time
+  within -9 % / +8 % per run, -0.8 % in total.
+- **192.1 and 513.** No change in the Q30 windows of any run. I10866 (debug dump): at 513 the 5 reads with an inserted `CA` now fill the
+  placeholders 518-519 like the others (0 insertions left after 517; 6 reads without the CA keep gaps). 192.1: all 20 reads with a gap at 193, as before.
+- **Simulations against the truth.** Q30 and Q50 errors unchanged in all 12 cells. Unfiltered: one more in T2a1 mix 25 32x (78 -> 79; a PHRED-5
+  A on the placeholder at column 16181).
+- **Empirical changes.** DA11: read 4698 keeps its C at 5566 (5566 T PHRED 46 -> 17, so N at Q30) and its 4:3 indel structure; its
+  insertion is now `TAAA` after 5569, the leftmost equivalent position, while the two reads with `AAA` keep it after 5570, so the AAA call (PHRED
+  8.6, below Q30 before) drops to 0; 5574 A goes from PHRED 5 to 31. DA227: 5571 T PHRED 55 -> 21 in the same region. Loschbour (endogenous
+  consensus almost all N): 15 low-PHRED columns change. RISE412: one insertion with posterior 0.01 moves. Everything else identical at Q30.
+- **Aligner unit cases** (standalone harness, scratchpad): substitution kept against an indel pair; one inserted base or a `CA` moved onto
+  placeholders; homopolymer deletions leftmost; no insertion in the first or last 5 bases of a partial read; window split at a threshold of
+  2 when noise of 1-2 observations chains 150-560 into one cluster (the sites at 192 and 518 stay in windows).
+
+Binary after the review: md5 `0e47fec23f5792b9f5bdfefd1651b299` (`bench/scratch/grid_v26/bin/vgan`; the 20 runs above used the build
+just before it, md5 `bd0dbc05163cc5f2bda8a1bcbb2c592b`, which differs only in a log label of the spread search; DA11 and L2 mix 45 16x rerun with
+the final build give byte-identical `out_*` files, `bench/scratch/v26_test/v26final/`); the E+F build before the review is kept as
+`bench/scratch/grid_v26/bin_EF/vgan` (md5 `21e472de9d1de83828779ce64e4167ef`).
+
+## Candidate restrictions and the length-term ablation (2026-12-14)
+
+**Problem.** In 41 of the 67 AmtDB samples labeled detected, the second genome is a Neanderthal or Denisovan node (median 0.8 %), which is
+implausible as present-day contamination. In Loschbour the archaic node `Node6233` was even reported as the endogenous genome (97.4 %
+contamination, published 0.3 %), and the role check confirmed it. Plan item E: restrict the candidates. Plan item F: switch off the
+fragment-length term, for an ablation.
+
+**Options** (all opt-in; `setup_restrictions`, `roles_allowed` in `Ajvar.cpp`):
+- `--present-day-contaminant`: the contaminant must be a present-day human node. `--sample-species modern|archaic|any` (default `any`): the
+  endogenous genome must be a present-day human node / a node of the archaic clade. `--archaic-clade NODE` overrides the clade root.
+- **Sets from the tree.** Archaic clade = every node at or below the MRCA of the archaic anchor genomes that the spread search already used
+  (`MK388903.1`, `MT576650.1`-`MT576653.1`). In ajvardb this is `Node6213`, with all 25 archaic tips and 49 nodes. Its ancestors (`Node2` and the
+  root `Node1`, which is also the MRCA of the human tips because L0 branches off at the root) are ancestral to the human/archaic split and
+  belong to neither set. The remaining 12,799 nodes are present-day human nodes, including reconstructed ancestors of human haplotypes only.
+  The `mt-MRCA` tip is a human tip of the tree and therefore counts as present-day.
+- **Where.** RPVG pair (`choose_sources`: a combination without an allowed role assignment is dropped; if none is left, the allowed haplotype of the
+  best one is used alone and the second genome is searched); contaminant search (`discover_contaminant`, exhaustive and spread: a candidate is
+  scored only in its allowed roles); `pile_role_test` (one allowed role: that role; none: the pair is not tested); `placement_posterior` (no mass on
+  disallowed nodes, so also the refinement and the pooled alternatives); flat-pile fallback; k = 1 genome and partner searches of the k-model
+  report (`k2_k1genome_contaminant` NA when the k = 1 genome is not an allowed contaminant). `roles_uncertain` needs the swapped roles to be
+  allowed. Not restricted: the MCMC sampler (its placements are diagnostics and enter only through the restricted pile test). Two edge
+  cases found in review, in modes the packaged runs do not use: in the default (MCMC) mode, when the pile has too few reads at the columns where
+  the sources differ, the sampler's fraction and placements are reported (weak_evidence) and may lie outside the restriction; a `WARNING:
+  candidate restriction:` line is then logged. With `--candidate-search spread`, an RPVG k = 1 anchor allowed in neither role (which left the
+  spread search without candidates and stopped it with an error) is replaced by RPVG's allowed haplotype, with a log line. Test (`bench/scratch/v26_test/rev/ef/`):
+  Chagyrskaya 02 with `--candidate-search spread --present-day-contaminant --sample-species modern` and an RPVG k = 1 result naming
+  `MK388903.1`: the E+F build stops ("no candidate ... among the nodes allowed"), the final build uses `H3ae` as the anchor and finishes
+  (roles uncertain, weak_evidence). The E and F options rechecked with the final build (Loschbour restricted, L2 mix 45 16x without the length
+  term, Chagyrskaya 02 archaic): `_summary.tsv` identical to the earlier tests apart from the consensus row.
+- `--no-length-term`: `fit_mixture` without the length term in `pile_role_test` and `run_model`; the damage grid, the posterior draws and the
+  consensus responsibilities then have no length term either. Not changed: the contaminant search (never had one) and the k-model report.
+- **Output.** `_summary.tsv` rows `candidates_endogenous`, `candidates_contaminant`, `archaic_clade`, `fragment_length_term` (always written, at
+  the end); log lines `candidate restriction:` and, with `--no-length-term`, `fragment-length term ... switched off`.
+
+**Tests** (`bench/scratch/v26_test/ef/`, `test_table.tsv`; cached RPVG, `--no-mcmc`, `-t 2`, `--seed 7`; step-A binary `bin_stepA` for
+baselines that were not yet run):
+- **Options off = step A.** DA11 and L2 mix 45 16x: every `out_*` file is byte-identical to the step-A run, apart from the four new summary rows.
+- **`--no-length-term`.** L2 mix 45 16x (truth 42.0 % of reads, 65.8 % of nucleotides): 40.5 % [38.5, 42.6] -> 63.4 % [59.5, 67.1]; nucleotides
+  64.0 -> 68.6 %. D4a1d mix 65 16x (truth 23.1 % / 44.3 %): 24.7 % [23.0, 26.4] -> 42.0 % [37.3, 46.9]; nucleotides 46.1 -> 45.8 %. Without the
+  length term the read-based estimate moves to the nucleotide-based value (about +20 points): the informative reads are the long contaminant
+  fragments, and only the length term lets the many short, uninformative reads count as endogenous. The nucleotide estimate hardly moves.
+- **Neanderthals with `--sample-species archaic`** (with and without `--present-day-contaminant`). Chagyrskaya 02 (45.0 %) and Mezmaiskaya B9687
+  (40.3 %): estimates, intervals, sources, placements and consensus files identical to the unrestricted run. Only the k-model report changes,
+  because its k = 1 genome must now be archaic (Chagyrskaya 02: `Node6213` instead of the contaminant-like H1+16355).
+- **Archaic-sink samples with `--present-day-contaminant --sample-species modern`** (published values in parentheses).
+  - Loschbour (0.3 %): the archaic node is gone, but the sink moves to `L0b*`, again reported as the endogenous genome (96.9 %). The role check
+    now says inconclusive, so the roles are flagged as uncertain, and the swapped estimate is 2.8 % [2.4, 3.3].
+  - DA124 (16 %): 0.5 % -> 0.4 %, second genome `L0d2a1a3*` instead of `KT780370.1`.
+  - DA112 (10 %): 0.4 % -> 1.9 %, second genome `Node5531` (D4k) instead of `Node6233`.
+  - KK1 (0.07 %): 3.3 % -> 4.2 %, second genome `L0b*` instead of `Node6233`.
+  - With `--present-day-contaminant` alone, Loschbour is unchanged (97.4 %, `Node6233` endogenous): the swapped roles are allowed because the
+    endogenous genome is not restricted.
+- **Conclusion.** The restriction removes the archaic second genome but not the signal. The reads that the archaic clade absorbed go to the deepest
+  human lineage (L0) or to another distant present-day node, and the estimates do not move towards the published values. For the manuscript this
+  supports stating the archaic sink as a limitation (a few percent with a divergent second genome is an upper bound), not claiming a fix. An
+  explicit component for foreign reads would be the next step. The full run is packaged in `bench/v26/` (`commands_3_emp_restricted.txt`, `commands_4_sim_restricted.txt`,
+  `commands_5_sim_no_length_term.txt`).
+

@@ -112,6 +112,11 @@ struct Options {
     bool role_damage = true;             // pile role test: decide which genome is ancient with every read's terminal damage evidence (all columns, profile over the ancient fraction) included; --no-role-damage switches it off
     bool rpvg_k1 = true;                 // spread searches: run RPVG with k=1 for the anchor (false: the dominant source of the k=2 pair)
     bool k1_model = true;                // MCMC mode: also run the one-source sampler model K (k = 1, reported in <out>_k_models.tsv only); --no-k1-model skips it
+    // Candidate restrictions (opt-in, 2026-12-14; see setup_restrictions). Off by default: every tree node can be either genome.
+    bool present_day_contaminant = false;   // --present-day-contaminant: the contaminant must be a present-day human node (not archaic, not an ancestor of the human/archaic split)
+    string sample_species = "any";          // --sample-species modern | archaic | any: the tree nodes allowed as the endogenous genome
+    string archaic_clade;                   // --archaic-clade NODE: root of the archaic clade (default: the MRCA of the archaic anchor genomes of the database)
+    bool length_term = true;                // --no-length-term: no fragment-length term in the mixture likelihood of the estimate (ablation)
     bool verbose = false;
     Stage stop_after = Stage::All;
     // hidden, for development: skip RPVG/MCMC and assume "ENDOGENOUS_NAME,CONTAMINANT_NAME" with this endogenous fraction
@@ -171,8 +176,18 @@ struct Context {
     vector<string> node_seq;             // per tree node: its sequence per alignment column (N where the node has no path); built on demand
     vector<char> node_has_seq;
     vector<vector<int32_t>> node_gapcols;   // per tree node: the columns its path skips (node_seq has N there, the k-model scores them as the gap allele)
+    // archaic clade and candidate restrictions (setup_restrictions)
+    int archaic_root = -1;                  // tree node at the root of the archaic clade; -1 = none found
+    vector<char> archaic;                   // per tree node: in the archaic clade (the root and everything below it); empty if archaic_root < 0
+    vector<char> endo_ok, cont_ok;          // per tree node: allowed as the endogenous / the contaminant genome; EMPTY = every node allowed (no restriction)
+    string endo_restriction = "any", cont_restriction = "any";
     std::mt19937_64 rng;
 };
+static inline bool endo_allowed(const Context &C, int n) { return C.endo_ok.empty() || (n >= 0 && n < (int) C.endo_ok.size() && C.endo_ok[n]); }
+static inline bool cont_allowed(const Context &C, int n) { return C.cont_ok.empty() || (n >= 0 && n < (int) C.cont_ok.size() && C.cont_ok[n]); }
+static inline bool restricted(const Context &C) { return !C.endo_ok.empty() || !C.cont_ok.empty(); }
+// role assignment "anc is the ancient (endogenous) genome, mod the contaminant" allowed by the restrictions
+static inline bool roles_allowed(const Context &C, int anc, int mod) { return endo_allowed(C, anc) && cont_allowed(C, mod); }
 
 static bool file_exists(const string &p) { return std::filesystem::exists(p); }
 
@@ -537,6 +552,87 @@ static string node_label_of(Context &C, int node) {
     return it != d.originalPathNames.end() ? it->second : ln;
 }
 
+// ------------------------------------------------------------------------------------------------ archaic clade, candidate restrictions
+// The archaic clade is found on the tree, not from a list of archaic genomes: its root is the most recent common ancestor of the archaic anchor
+// genomes of the database (Chagyrskaya 8 MK388903.1 and the Denisovan MT576650.1-MT576653.1; in ajvardb Node6213, the Neanderthal + Denisovan
+// clade with all 25 archaic tips), or the node given with --archaic-clade. Every node at or below that root is archaic. The nodes on the path from
+// the root's parent up to the tree root are ancestors of the human/archaic split. Every other node is a present-day human node: a haplotype of the
+// human tree or a reconstructed ancestor of human haplotypes only.
+//   --present-day-contaminant      the contaminant must be a present-day human node
+//   --sample-species modern        the endogenous genome must be a present-day human node (anatomically modern human samples)
+//   --sample-species archaic       the endogenous genome must be in the archaic clade (Neanderthal / Denisovan samples)
+// Without these options (the default) endo_ok / cont_ok stay empty and every tree node is a candidate for both roles, as before.
+static void setup_restrictions(Context &C) {
+    const Options &o = C.opt;
+    const size_t nn = C.tree->nodes.size();
+    auto node_at = [&](size_t n) { return C.tree->nodes[n]; };
+    string how;
+    if (!o.archaic_clade.empty()) {
+        for (size_t n = 0; n < nn && C.archaic_root < 0; ++n)
+            if (node_at(n) && (node_label_of(C, (int) n) == o.archaic_clade || node_at(n)->longname == o.archaic_clade)) C.archaic_root = (int) n;
+        if (C.archaic_root < 0) throw runtime_error("[ajvar] --archaic-clade: no tree node is called '" + o.archaic_clade + "'");
+        how = "given with --archaic-clade";
+    } else {
+        static const char *ACC[] = {"MK388903.1", "MT576650.1", "MT576651.1", "MT576652.1", "MT576653.1"};
+        vector<int> anchors;
+        for (size_t n = 0; n < nn; ++n) if (node_at(n) && node_at(n)->isLeaf()) {
+            const string lb = node_label_of(C, (int) n);
+            for (const char *a : ACC) if (lb == a) anchors.push_back((int) n);
+        }
+        if (!anchors.empty()) {
+            spidir::Node *m = node_at(anchors[0]);
+            for (size_t i = 1; i < anchors.size(); ++i) {
+                std::unordered_set<spidir::Node*> up;
+                for (auto *x = m; x; x = x->parent) up.insert(x);
+                auto *x = node_at(anchors[i]);
+                while (x && !up.count(x)) x = x->parent;
+                if (x) m = x;
+            }
+            C.archaic_root = m->name;
+            how = "MRCA of " + to_string(anchors.size()) + " archaic anchor genomes";
+        }
+    }
+    vector<char> split_anc(nn, 0);
+    size_t n_arch = 0, n_arch_tips = 0;
+    if (C.archaic_root >= 0) {
+        spidir::Node *m = node_at(C.archaic_root);
+        C.archaic.assign(nn, 0);
+        for (size_t n = 0; n < nn; ++n) if (node_at(n))
+            for (auto *x = node_at(n); x; x = x->parent) if (x == m) { C.archaic[n] = 1; ++n_arch; n_arch_tips += node_at(n)->isLeaf(); break; }
+        for (auto *x = m->parent; x; x = x->parent) split_anc[x->name] = 1;
+    }
+    const bool want = o.present_day_contaminant || o.sample_species != "any";
+    if (!want) return;
+    if (C.archaic_root < 0)
+        throw runtime_error("[ajvar] --present-day-contaminant / --sample-species need the archaic clade, but none of the archaic anchor genomes (MK388903.1, MT576650.1-MT576653.1) "
+                            "is a tip of this tree; give its root with --archaic-clade");
+    vector<char> present(nn, 0);
+    size_t n_present = 0;
+    spidir::Node *hm = nullptr;                                          // MRCA of the present-day tips (logged)
+    for (size_t n = 0; n < nn; ++n) if (node_at(n) && !C.archaic[n] && !split_anc[n]) {
+        present[n] = 1; ++n_present;
+        if (!node_at(n)->isLeaf()) continue;
+        if (!hm) { hm = node_at(n); continue; }
+        std::unordered_set<spidir::Node*> up;
+        for (auto *x = hm; x; x = x->parent) up.insert(x);
+        auto *x = node_at(n);
+        while (x && !up.count(x)) x = x->parent;
+        if (x) hm = x;
+    }
+    if (o.present_day_contaminant) { C.cont_ok = present; C.cont_restriction = "present_day"; }
+    if (o.sample_species == "modern") { C.endo_ok = present; C.endo_restriction = "modern"; }
+    else if (o.sample_species == "archaic") { C.endo_ok = C.archaic; C.endo_restriction = "archaic"; }
+    string split;
+    for (size_t n = 0; n < nn; ++n) if (split_anc[n]) split += (split.empty() ? "" : ",") + node_label_of(C, (int) n);
+    ostringstream ss;
+    ss << "candidate restriction: endogenous genome " << (C.endo_restriction == "modern" ? "present-day human nodes only (--sample-species modern, " + to_string(n_present) + " nodes)"
+                                                     : C.endo_restriction == "archaic" ? "archaic clade only (--sample-species archaic, " + to_string(n_arch) + " nodes)" : string("any node"))
+       << "; contaminant " << (o.present_day_contaminant ? "present-day human nodes only (" + to_string(n_present) + " nodes)" : string("any node"))
+       << "; archaic clade " << node_label_of(C, C.archaic_root) << " (" << how << "; " << n_arch_tips << " tips, " << n_arch << " nodes); ancestors of the human/archaic split, in neither set: "
+       << (split.empty() ? string("none") : split) << "; MRCA of the present-day tips " << (hm ? node_label_of(C, hm->name) : string("NA"));
+    logmsg(ss.str());
+}
+
 static const double MIN_DETECTION_GAIN = 25.0;          // log-likelihood gain of the two-genome model over a single genome needed to call contamination
 static const size_t MIN_MINOR_READS = 6;                // at least this many reads assigned to the minor genome, ...
 static const size_t MIN_MINOR_COLUMNS = 8;              // the minor genome's reads must show its allele at this many distinct differing columns ...
@@ -567,11 +663,41 @@ static void choose_sources(Context &C) {
         try { c.post = stod(combo.back()); } catch (...) { continue; }
         combos.push_back(c);
     }
+    // candidate restrictions: a pair is usable if one of its two role assignments is allowed; a single haplotype if it is allowed in one role
+    // (the second genome is then searched under the restriction by discover_contaminant)
+    // If no combination is usable, the haplotype of the most probable combination that is allowed in a role (as the endogenous genome if
+    // possible) is used alone, and the second genome is searched under the restriction.
+    size_t n_excluded = 0;
+    string restriction_reason;
+    if (restricted(C)) {
+        vector<Combo> keep;
+        const Combo *top = nullptr;
+        for (const Combo &c : combos) {
+            if (!top || c.post > top->post) top = &c;
+            const int a = c.nodes[0]->name, b = c.nodes[1]->name;
+            const bool ok = c.distinct ? (roles_allowed(C, a, b) || roles_allowed(C, b, a)) : (endo_allowed(C, a) || cont_allowed(C, a));
+            if (ok) keep.push_back(c); else ++n_excluded;
+        }
+        if (n_excluded) logmsg("candidate restriction: " + to_string(n_excluded) + " of " + to_string(combos.size()) + " RPVG haplotype combinations excluded (no allowed role assignment)");
+        if (keep.empty() && top) {
+            spidir::Node *h = nullptr;
+            for (int pass = 0; pass < 2 && !h; ++pass)
+                for (spidir::Node *x : top->nodes) if (!h && (pass == 0 ? endo_allowed(C, x->name) : cont_allowed(C, x->name))) h = x;
+            if (h) {
+                Combo c; c.post = top->post; c.nodes = {h, h}; c.distinct = false;
+                keep.push_back(c);
+                restriction_reason = "RPVG's most probable combination (" + d.originalPathNames[top->nodes[0]->longname] + " + " + d.originalPathNames[top->nodes[1]->longname]
+                                     + ") has no role assignment allowed by the candidate restriction; " + d.originalPathNames[h->longname] + " is used alone";
+            }
+        }
+        combos.swap(keep);
+    }
     int ibest = -1, idist = -1;
     for (size_t i = 0; i < combos.size(); ++i) {
         if (ibest < 0 || combos[i].post > combos[ibest].post) ibest = (int) i;
         if (combos[i].distinct && (idist < 0 || combos[i].post > combos[idist].post)) idist = (int) i;
     }
+    if (ibest < 0 && n_excluded) throw runtime_error("[ajvar] no haplotype of RPVG's combinations is allowed by the candidate restriction (--present-day-contaminant / --sample-species); inspect " + C.opt.out + "_rpvg_haplotypes.txt");
     if (ibest < 0) throw runtime_error("[ajvar] RPVG returned no haplotype combination (too few reads?); inspect " + C.opt.out + "_rpvg_haplotypes.txt");
 
     vector<spidir::Node*> pick;
@@ -584,6 +710,7 @@ static void choose_sources(Context &C) {
         pick = {H, O2};
         C.rpvg_posterior = combos[ibest].post;
         reason = "RPVG explains the reads with a single haplotype (posterior " + to_string(combos[ibest].post).substr(0, 5) + ")";
+        if (!restriction_reason.empty()) reason = restriction_reason;
     } else {
         pick = combos[ibest].nodes;
         C.rpvg_posterior = combos[ibest].post;
@@ -1257,7 +1384,12 @@ static void discover_contaminant(Context &C) {
     const int hs = (C.rpvg_props.size() == 2 && C.rpvg_props[1] > C.rpvg_props[0]) ? 1 : 0;
     const bool spread = o.candidate_search != "exhaustive";
     if (spread && o.rpvg_k1) run_rpvg_k1(C);
-    const int Hnode = (spread && C.k1_node >= 0) ? C.k1_node : C.source_nodes[hs];     // spread: the RPVG k=1 haplotype is the anchor
+    int Hnode = (spread && C.k1_node >= 0) ? C.k1_node : C.source_nodes[hs];           // spread: the RPVG k=1 haplotype is the anchor
+    if (!endo_allowed(C, Hnode) && !cont_allowed(C, Hnode)) {                            // candidate restriction: an anchor allowed in neither role
+        const int alt = (endo_allowed(C, C.source_nodes[hs]) || cont_allowed(C, C.source_nodes[hs])) ? C.source_nodes[hs] : C.source_nodes[1 - hs];
+        logmsg("candidate restriction: the anchor " + node_label_of(C, Hnode) + " is allowed in neither role; RPVG's haplotype " + node_label_of(C, alt) + " is the anchor instead");
+        Hnode = alt;
+    }
     ensure_node_sequences(C);
     vector<int> cand;                                               // every tree node (haplotype or reconstructed ancestor) with a path
     for (size_t n = 0; n < C.node_seq.size(); ++n) if (C.node_has_seq[n] && (int) n != Hnode) cand.push_back((int) n);
@@ -1267,7 +1399,7 @@ static void discover_contaminant(Context &C) {
     const string hseq = C.node_seq[Hnode];
     const string eseq = majority_sequence(pu, hseq, 3, 0.7);
     size_t ediff = 0; for (int x = 0; x < frame.ncols; ++x) if (eseq[x] != hseq[x] && eseq[x] != 'N' && hseq[x] != 'N') ++ediff;
-    const bool single_hap = C.scan_reason.rfind("RPVG explains", 0) == 0;
+    const bool single_hap = C.scan_reason.rfind("RPVG explains", 0) == 0 || C.source_nodes[0] == C.source_nodes[1];   // (the second: one haplotype kept by the candidate restriction)
     const double pi_e0 = spread ? 0.9 : (single_hap ? 0.95 : std::min(0.95, std::max(0.5, C.rpvg_props[hs])));   // spread: the anchor holds 90 % of the reads (contamination 10 % / 90 %)
     ReplicateModel M;
     M.pileup = &pu; M.damage = &C.damage; M.kappa = o.modern_damage;
@@ -1280,6 +1412,7 @@ static void discover_contaminant(Context &C) {
     #pragma omp parallel for schedule(dynamic, 16) num_threads(o.threads)
     for (long ci = 0; ci < (long) cand.size(); ++ci) {
         const int c = cand[ci];
+        if (!roles_allowed(C, Hnode, c) && !roles_allowed(C, c, Hnode)) continue;   // candidate restriction: c is allowed in neither role
         const string &cseq = C.node_seq[c];
         size_t ncols_diag = 0;
         for (char dflag : diagnostic_columns(eseq, cseq)) ncols_diag += dflag;
@@ -1290,6 +1423,7 @@ static void discover_contaminant(Context &C) {
         for (size_t j = 0; j < le1.size(); ++j) { null1 += le1[j]; null2 += le2[j]; if (le1[j] != 0.0 || lc1[j] != 0.0) ++n_inf; }
         const double null_ll = std::max(null1, null2);                           // best single-genome explanation
         for (int role = 1; role <= 2; ++role) {
+            if (role == 1 ? !roles_allowed(C, Hnode, c) : !roles_allowed(C, c, Hnode)) continue;   // candidate restriction (the hit stays empty)
             const vector<double> &le = role == 1 ? le1 : le2, &lc = role == 1 ? lc1 : lc2;
             double ll; const double pi = best_pi(le, lc, ll);
             Hit &h = hits[2 * ci + role - 1];
@@ -1302,28 +1436,10 @@ static void discover_contaminant(Context &C) {
         // contaminant and the endogenous genome is one of N evenly spaced leaves (archaic ones allowed). A candidate must differ from e at >= MIN_DIAG_COLUMNS columns
         // (not the same haplogroup). "Evenly spaced": farthest-point sampling on the tree distance from a random start in a random pool of 400 leaves.
         // Archaic leaves = everything below the common ancestor of the archaic genomes of the graph (Chagyrskaya 8, the Denisova genomes ...); none if the graph has none of them.
+        // (the archaic clade of setup_restrictions: the MRCA of the archaic anchor genomes, or --archaic-clade)
         vector<char> archaic(C.node_seq.size(), 0);
         size_t n_arch = 0;
-        {
-            static const char *ACC[] = {"MK388903.1", "MT576650.1", "MT576651.1", "MT576652.1", "MT576653.1"};
-            vector<int> anchors;
-            for (size_t n = 0; n < C.node_seq.size(); ++n) if (d.tree->nodes[n]->isLeaf()) {
-                const string lb = node_label_of(C, (int) n);
-                for (const char *a : ACC) if (lb == a) anchors.push_back((int) n);
-            }
-            if (!anchors.empty()) {
-                spidir::Node *m = d.tree->nodes[anchors[0]];
-                for (size_t i = 1; i < anchors.size(); ++i) {
-                    std::unordered_set<spidir::Node*> up;
-                    for (auto *x = m; x; x = x->parent) up.insert(x);
-                    auto *x = d.tree->nodes[anchors[i]];
-                    while (x && !up.count(x)) x = x->parent;
-                    if (x) m = x;
-                }
-                for (size_t n = 0; n < C.node_seq.size(); ++n)
-                    for (auto *x = d.tree->nodes[n]; x; x = x->parent) if (x == m) { archaic[n] = 1; ++n_arch; break; }
-            }
-        }
+        for (size_t n = 0; n < C.archaic.size() && n < archaic.size(); ++n) if (C.archaic[n]) { archaic[n] = 1; ++n_arch; }
         vector<int> leaves1, leaves2;
         {
             vector<char> okc(cand.size(), 0);
@@ -1334,7 +1450,10 @@ static void discover_contaminant(Context &C) {
                 for (char f : diagnostic_columns(eseq, C.node_seq[cand[ci]])) nc += f;
                 okc[ci] = nc >= MIN_DIAG_COLUMNS;
             }
-            for (size_t ci = 0; ci < cand.size(); ++ci) if (okc[ci]) { leaves2.push_back(cand[ci]); if (!archaic[cand[ci]]) leaves1.push_back(cand[ci]); }
+            for (size_t ci = 0; ci < cand.size(); ++ci) if (okc[ci]) {
+                if (roles_allowed(C, cand[ci], Hnode)) leaves2.push_back(cand[ci]);                          // candidate restriction (no-op without one)
+                if (!archaic[cand[ci]] && roles_allowed(C, Hnode, cand[ci])) leaves1.push_back(cand[ci]);
+            }
         }
         auto fps = [&](vector<int> pool) {
             std::shuffle(pool.begin(), pool.end(), C.rng);
@@ -1361,7 +1480,7 @@ static void discover_contaminant(Context &C) {
         const vector<int> uv(uni.begin(), uni.end());
         logmsg("spread search: " + to_string(sel1.size()) + " evenly spaced non-archaic leaves (contaminant role, pool " + to_string(leaves1.size()) + ") and " + to_string(sel2.size()) +
                " leaves (endogenous role, pool " + to_string(leaves2.size()) + "; " + to_string(n_arch) + " archaic nodes excluded from the contaminant role), anchor " + node_label_of(C, Hnode) +
-               (C.k1_node >= 0 ? " (RPVG k=1)" : " (RPVG k=2 pair)"));
+               (C.k1_node >= 0 && Hnode == C.k1_node ? " (RPVG k=1)" : " (RPVG k=2 pair)"));
         const double lp = std::log(pi_e0), lq = std::log(1.0 - pi_e0);
         vector<Hit> tmp(2 * uv.size());
         #pragma omp parallel for schedule(dynamic, 2) num_threads(o.threads)
@@ -1396,7 +1515,8 @@ static void discover_contaminant(Context &C) {
         if (best.role == 1) diagnostic_read_loglik(M, pi_e0, -1, eseq, C.node_seq[best.node], true, best_le, best_lc);
         else diagnostic_read_loglik(M, pi_e0, -1, eseq, C.node_seq[best.node], false, best_le, best_lc);
     }
-    if (best.node < 0) throw runtime_error("[ajvar] contaminant search: no candidate differs from the endogenous genome at covered columns");
+    if (best.node < 0) throw runtime_error(string("[ajvar] contaminant search: no candidate differs from the endogenous genome at covered columns")
+                                           + (restricted(C) ? " among the nodes allowed by the candidate restriction" : ""));
 
     std::sort(hits.begin(), hits.end(), [](const Hit &x, const Hit &y) { return x.delta > y.delta; });
     {
@@ -1647,7 +1767,7 @@ static ModelRun run_model(Context &C, char label, const vector<double> &pi_start
         M.recon_logL = rec;
     }
     gam_guard.reset();
-    MixFit mf = fit_mixture(M.ll_endo, M.ll_cont, M.read_len, true);
+    MixFit mf = fit_mixture(M.ll_endo, M.ll_cont, M.read_len, o.length_term);     // --no-length-term: sequence + damage only
     M.mix_loglik = mf.loglik;
     M.mix_len_used = mf.separated;
     M.mu_e = mf.mu_e; M.sd_e = mf.sd_e; M.mu_c = mf.mu_c; M.sd_c = mf.sd_c;
@@ -1697,6 +1817,7 @@ static vector<pair<int, double>> placement_posterior(Context &C, const string &k
         #pragma omp for schedule(dynamic, 32)
         for (long i = 0; i < (long) nn; ++i) {
             if (!C.node_has_seq[i]) continue;
+            if (unknown_is_ancient ? !endo_allowed(C, (int) i) : !cont_allowed(C, (int) i)) continue;    // candidate restriction: no mass (no-op without one)
             touched.clear();
             // role "ancient first": the first sequence is the ancient one
             if (unknown_is_ancient) diagnostic_read_loglik_add(M, DT, C.node_seq[i], known_seq, true, le, lc, mark, touched);   // le: node (ancient), lc: known (modern)
@@ -1753,6 +1874,8 @@ struct PileFit {
     std::string seq1, seq2;                // the per-column sequences of genome 1 / genome 2 used by the final fit (after the majority correction round)
     MixFit fit_other;                      // the other role (the other genome ancient): its sequence + length fit and per-read terms, for the
     vector<double> le_other, lc_other;     //   alternative estimate reported when the roles are uncertain (see role_damage_check)
+    bool excluded = false;                 // candidate restriction: neither role assignment of the pair is allowed (not tested)
+    bool roles_forced = false;             // candidate restriction: only one role assignment is allowed, so the role is that one
 };
 
 // threads < 0: C.opt.threads. logbuf: the log line of the role test is appended there instead of written (several role tests in parallel keep their log order).
@@ -1762,6 +1885,10 @@ static PileFit pile_role_test(Context &C, int node1, int node2, int threads = -1
     auto &d = *C.dta;
     Pileup &pu = ensure_pileup(C);
     const string n1 = node_label_of(C, node1), n2 = node_label_of(C, node2);
+    // candidate restriction (--present-day-contaminant / --sample-species): the allowed role assignments of the pair; both without one
+    const bool ok1 = roles_allowed(C, node1, node2), ok2 = roles_allowed(C, node2, node1);
+    if (!ok1 && !ok2) { R.excluded = true; return R; }
+    R.roles_forced = !(ok1 && ok2);
     string s1 = path_column_sequence(d.graph, pu.frame, n1);
     string s2 = path_column_sequence(d.graph, pu.frame, n2);
     ReplicateModel M;
@@ -1781,12 +1908,12 @@ static PileFit pile_role_test(Context &C, int node1, int node2, int threads = -1
         for (int pass = 0; pass < 2; ++pass) {
             diagnostic_read_loglik(M, p1, -1, s1, s2, true, le1, lc1);        // role 1: genome 1 ancient
             diagnostic_read_loglik(M, p2, -1, s1, s2, false, le2, lc2);       // role 2: genome 2 ancient
-            f1 = fit_mixture(le1, lc1, len, true, T);
-            f2 = fit_mixture(lc2, le2, len, true, T);
+            f1 = fit_mixture(le1, lc1, len, C.opt.length_term, T);     // --no-length-term: no fragment-length term (ablation)
+            f2 = fit_mixture(lc2, le2, len, C.opt.length_term, T);
             p1 = std::min(0.95, std::max(0.05, f1.pi)); p2 = std::min(0.95, std::max(0.05, f2.pi));
         }
         if (round == 0) {
-            const bool role1 = f1.loglik >= f2.loglik;
+            const bool role1 = R.roles_forced ? ok1 : f1.loglik >= f2.loglik;
             const double frac1 = role1 ? f1.pi : 1.0 - f2.pi;                // fraction of reads of genome 1
             if (frac1 >= 0.5) s1 = majority_sequence(pu, s1, 3, 0.7); else s2 = majority_sequence(pu, s2, 3, 0.7);
         }
@@ -1837,12 +1964,13 @@ static PileFit pile_role_test(Context &C, int node1, int node2, int threads = -1
         ostringstream os;
         os << fixed << setprecision(1) << "role test with terminal damage (" << n1 << " + " << n2 << "): genome 1 ancient logL " << dg1.ll << " (ancient fraction " << setprecision(3) << dg1.pi << setprecision(1)
            << "), genome 2 ancient " << dg2.ll << " (" << setprecision(3) << dg2.pi << setprecision(1) << "); fits without the damage evidence: " << f1.loglik << " (" << setprecision(3) << f1.pi << setprecision(1) << ") vs "
-           << f2.loglik << " (" << setprecision(3) << f2.pi << setprecision(1) << ")" << (((dg1.ll >= dg2.ll) != (f1.loglik >= f2.loglik)) ? " - the damage evidence reverses the roles" : "");
+           << f2.loglik << " (" << setprecision(3) << f2.pi << setprecision(1) << ")" << (((dg1.ll >= dg2.ll) != (f1.loglik >= f2.loglik)) ? " - the damage evidence reverses the roles" : "")
+           << (R.roles_forced ? string(" - role fixed by the candidate restriction: genome ") + (ok1 ? "1" : "2") + " is ancient" : string());
         if (logbuf) *logbuf += os.str() + "\n"; else logmsg(os.str());
         R.ll1 = dg1.ll; R.ll2 = dg2.ll;
     }
     R.pi1 = f1.pi; R.pi2 = f2.pi;
-    R.role = R.ll1 >= R.ll2 ? 1 : 2;
+    R.role = R.roles_forced ? (ok1 ? 1 : 2) : (R.ll1 >= R.ll2 ? 1 : 2);
     R.fit = R.role == 1 ? f1 : f2;
     const vector<double> &fe = R.role == 1 ? le1 : lc2, &fc = R.role == 1 ? lc1 : le2;
     double ll; best_pi(fe, fc, ll);
@@ -2558,6 +2686,7 @@ static void k_models_pile(Context &C, KReport &K, bool pair_valid, int g1_node, 
     #pragma omp parallel for schedule(dynamic, 32) num_threads(T)
     for (long i = 0; i < (long) nn; ++i) {
         if (!C.node_has_seq[i]) continue;
+        if (!endo_allowed(C, (int) i)) continue;                         // candidate restriction: the k = 1 genome is the (ancient) endogenous genome
         const string g = kseq((int) i);
         double sc = 0;
         for (int x = 0; x < ncols; ++x) if (mask[x]) sc += S[(size_t) x * K_ALLELES + full_allele(g[x])];
@@ -2637,12 +2766,21 @@ static void k_models_pile(Context &C, KReport &K, bool pair_valid, int g1_node, 
         for (size_t i = 0; i < nn; ++i) if ((int) i == best || (C.node_has_seq[i] && D.diffs[i] == D.diffs[best])) D.excluded[i] = 1;
     }
     auto Tp = Clock::now();
+    // candidate restriction (no-op without one): contaminant partners must be allowed contaminants, ancient partners allowed endogenous genomes, and
+    // hypothesis (b) needs g1 to be an allowed contaminant (otherwise its row is NA)
+    const vector<char> excluded0 = D.excluded;
+    if (!C.cont_ok.empty()) for (size_t i = 0; i < nn; ++i) if (!C.cont_ok[i]) D.excluded[i] = 1;
     const PartnerFit pa = best_partner(C, D, true, 0.9, kseq, fs);     // g1 ancient + contaminant partner
-    const PartnerFit pb = best_partner(C, D, false, 0.1, kseq, fs);    // g1 contaminant + ancient partner
+    D.excluded = excluded0;
+    if (!C.endo_ok.empty()) for (size_t i = 0; i < nn; ++i) if (!C.endo_ok[i]) D.excluded[i] = 1;
+    const bool b_allowed = cont_allowed(C, best);
+    const PartnerFit pb = b_allowed ? best_partner(C, D, false, 0.1, kseq, fs) : PartnerFit();    // g1 contaminant + ancient partner
+    D.excluded = excluded0;
     const double partner_s = secs(Tp);
     auto partner_label = [&](const PartnerFit &p) { return p.none ? string("none") : node_label_of(C, p.node); };
     K.ll_a = pa.fit.ll; K.frac_a = 1.0 - pa.fit.pi; K.partner_cont = partner_label(pa);
     K.ll_b = pb.fit.ll; K.frac_b = 1.0 - pb.fit.pi; K.partner_anc = partner_label(pb);
+    if (!b_allowed) { K.ll_b = NAN; K.frac_b = NAN; K.partner_anc = "excluded_by_restriction"; }
 
     // d) ajvar's own final pair, both roles (chosen by ajvar's differing-column test, not re-optimized here). The genome that pile_role_test gave the
     // majority correction (its sequence differs from the tree node's) gets the k-model majority correction instead.
@@ -2721,6 +2859,7 @@ static void k_models_pile(Context &C, KReport &K, bool pair_valid, int g1_node, 
         logmsg(ns.str());
     }
     for (int h = 0; h < 2; ++h) {
+        if (h == 1 && !b_allowed) continue;                            // row (b) not computed (candidate restriction)
         const double v = h == 0 ? K.ll_a : K.ll_b;
         ostringstream ns;
         ns << fixed << setprecision(6) << "k-model report: nesting check " << (h == 0 ? "k2_k1genome_ancient" : "k2_k1genome_contaminant") << " >= k2_same_genome - 1e-6: "
@@ -2786,7 +2925,7 @@ static void k_models_pile(Context &C, KReport &K, bool pair_valid, int g1_node, 
         string lab_a, lab_b;
         const LcFit la_ = partner_lc(pa, true, lab_a), lb_ = partner_lc(pb, false, lab_b);
         const LcFit l1 = fit_pair(sA, sB), l2 = fit_pair(sB, sA);
-        K.lc_same = ls.ll; K.lc_a = la_.ll; K.lc_b = lb_.ll; K.lc_pair1 = l1.ll; K.lc_pair2 = l2.ll; K.b_same = ls.b;
+        K.lc_same = ls.ll; K.lc_a = la_.ll; K.lc_b = b_allowed ? lb_.ll : NAN; K.lc_pair1 = l1.ll; K.lc_pair2 = l2.ll; K.b_same = ls.b;
         auto set_row = [&](const string &hyp, double ll, double lf, double frac, double b, const string &plab) {
             for (KHyp &h : K.rows) if (h.method == "pile" && h.hyp == hyp) { h.lc_ll = ll; h.lf_ll = lf; h.lc_frac = frac; h.lc_b = b; h.lc_partner = plab; }
         };
@@ -2794,7 +2933,8 @@ static void k_models_pile(Context &C, KReport &K, bool pair_valid, int g1_node, 
         set_row("k1", K.lc_k1, K.lc_k1, 0.0, NAN, "NA");
         set_fit("k2_same_genome", ls, "NA");
         set_fit("k2_k1genome_ancient", la_, lab_a);
-        set_fit("k2_k1genome_contaminant", lb_, lab_b);
+        if (b_allowed) set_fit("k2_k1genome_contaminant", lb_, lab_b);
+        else set_row("k2_k1genome_contaminant", NAN, NAN, NAN, NAN, "excluded_by_restriction");
         set_fit("ajvar_pair_genome1_ancient", l1, "NA");
         set_fit("ajvar_pair_genome2_ancient", l2, "NA");
         set_row("k1_tree_node_unrefined", lc_raw, lc_raw, 0.0, NAN, "NA");
@@ -3112,6 +3252,10 @@ static Outcome run_models(Context &C) {
         Sel S;
         if (pr.n1 == pr.n2 || pr.n1 < 0 || pr.n2 < 0) return S;
         PileFit f = pile_role_test(C, pr.n1, pr.n2);
+        if (f.excluded) {
+            logmsg("pile-based test, " + pr.what + " (" + node_label_of(C, pr.n1) + " vs " + node_label_of(C, pr.n2) + "): not tested, neither role assignment is allowed by the candidate restriction");
+            return S;
+        }
         logmsg("pile-based test, " + pr.what + " (" + node_label_of(C, pr.n1) + " vs " + node_label_of(C, pr.n2) + "): " + (f.ok ? "" : "not enough information (") +
                to_string(f.n_cols) + " differing columns" + (f.ok ? ", " + to_string(f.n_reads) + " reads (minor genome: " + to_string(f.minor_reads) + " reads, " + to_string(f.minor_cols) + " columns, " + to_string(f.minor_windows) + " windows), gain " + to_string((long) f.gain) + ", genome " + to_string(f.role) + " is ancient (logL " +
                to_string((long) std::max(f.ll1, f.ll2)) + " vs " + to_string((long) std::min(f.ll1, f.ll2)) + "), its fraction " + to_string(f.fit.pi).substr(0, 5) : ")"));
@@ -3261,6 +3405,14 @@ static Outcome run_models(Context &C) {
             // swap (the swapped estimate, 95-99.6 %, is far from every published value). A reverse swap (modern majority called endogenous) would look
             // the same and is not detected; no test case for one exists (bench/results/v22_report).
             O.role_uncertain = endo_minority && K.state != "confirmed";
+            // candidate restriction: when the swapped roles are not allowed (e.g. --sample-species archaic with a present-day contaminant), the roles are
+            // given by the restriction, not decided by the data, so they are not "uncertain" and no other-role estimate is reported (no-op without one)
+            const bool other_role_allowed = roles_allowed(C, mod, anc);
+            if (O.role_uncertain && !other_role_allowed) {
+                O.role_uncertain = false;
+                logmsg("note: the genome reported as endogenous is the minority of the reads and the role check is " + K.state
+                       + ", but the swapped roles are not allowed by the candidate restriction, so the roles are kept and not flagged as uncertain");
+            }
             if (O.role_uncertain && !pf.le_other.empty()) {
                 O.other_draws = mixture_posterior_draws(pf.le_other, pf.lc_other, pf.len, pf.fit_other, 4000, std::max(1, (int) C.opt.threads));
                 std::sort(O.other_draws.begin(), O.other_draws.end());
@@ -3291,15 +3443,20 @@ static Outcome run_models(Context &C) {
             logmsg("WARNING: the pile has too few reads at the columns where the two sources differ: contamination undetermined (run without --no-mcmc for the sampler's estimate)");
             O.flat_pile = true;
             O.best.mode_node_endo = C.source_nodes[0]; O.best.mode_node_cont = C.source_nodes[1];
+            if (!roles_allowed(C, C.source_nodes[0], C.source_nodes[1]) && roles_allowed(C, C.source_nodes[1], C.source_nodes[0]))   // candidate restriction
+                std::swap(O.best.mode_node_endo, O.best.mode_node_cont);
             O.best.pi_draws.resize(2000);
             for (size_t k = 0; k < O.best.pi_draws.size(); ++k) O.best.pi_draws[k] = (k + 0.5) / O.best.pi_draws.size();
             O.best.pi_median = 0.5; O.best.pi_lo = 0.025; O.best.pi_hi = 0.975;
             O.detected = false;
-            O.post_anc = {{C.source_nodes[0], 1.0}}; O.post_mod = {{C.source_nodes[1], 1.0}};
+            O.post_anc = {{O.best.mode_node_endo, 1.0}}; O.post_mod = {{O.best.mode_node_cont, 1.0}};
             O.pile = true;                                                  // the (empty) pile-based tables are the primary outputs
         } else {
             O.sampler_only = true;                                          // the sampler's fraction is the estimate; no pile-based verdict on the contamination
             O.detected = false;                                             // so no contamination call (was left at its default true: contamination_detected = yes)
+            if (restricted(C) && !roles_allowed(C, O.best.mode_node_endo, O.best.mode_node_cont))   // the sampler itself is not restricted
+                logmsg("WARNING: candidate restriction: the pile has too few reads at the columns where the two sources differ, and the sampler's placements ("
+                       + node_label_of(C, O.best.mode_node_endo) + " endogenous, " + node_label_of(C, O.best.mode_node_cont) + " contaminant), which are reported, are outside the restriction");
         }
     }
     O.weight = w_best;
@@ -3503,13 +3660,14 @@ static void consensus_stage(Context &C, const Outcome &O) {
         M.use_length = O.best.mix_len_used;
         M.len_lp_e = O.best.len_lp_e; M.len_lp_c = O.best.len_lp_c;
     } else {
-        M.use_length = fit_length_models(M, pi_med, -1);
+        M.use_length = o.length_term && fit_length_models(M, pi_med, -1);   // --no-length-term: lengths not used here either
     }
     {
         ostringstream ss;
         if (M.use_length)
             ss << "fragment lengths: endogenous median " << fixed << setprecision(0) << exp(M.len_mu_e) << " bp (sd of log " << setprecision(2) << M.len_sd_e
                << "), contaminant median " << setprecision(0) << exp(M.len_mu_c) << " bp (sd of log " << setprecision(2) << M.len_sd_c << ")";
+        else if (!o.length_term) ss << "fragment-length term switched off (--no-length-term): length evidence not used";
         else ss << "fragment lengths of the two sources do not separate: length evidence not used";
         logmsg(ss.str());
     }
@@ -3635,18 +3793,22 @@ static void consensus_stage(Context &C, const Outcome &O) {
         logmsg(ss.str());
     }
 
-    // development aid: AJVAR_DEBUG_COLS="520,530" dumps the pileup at those (1-based) columns
-    if (const char *dc = getenv("AJVAR_DEBUG_COLS")) {
+    // development aid: AJVAR_DEBUG_COLS="520,530" dumps the pileup at those (1-based) columns (as aligned here, and again after the indel re-layout below)
+    auto debug_cols = [&](const char *what, const string &cs_seq) {
+        const char *dc = getenv("AJVAR_DEBUG_COLS");
+        if (!dc) return;
         stringstream cs(dc); string tok;
         while (getline(cs, tok, ',')) {
             const int x = stoi(tok) - 1;
             if (x < 0 || x >= frame.ncols) continue;
-            cerr << "[ajvar-debug] column " << x + 1 << " ref=" << frame.reference_seq[x] << " cont=" << cseq[x] << " depth=" << pu.cols[x].size() << " insertions=" << pu.ins[x].size() << "\n";
+            cerr << "[ajvar-debug] " << what << "column " << x + 1 << " ref=" << frame.reference_seq[x] << " cont=" << cs_seq[x] << " depth=" << pu.cols[x].size() << " insertions=" << pu.ins[x].size() << "\n";
             for (const auto &ob : pu.cols[x])
                 cerr << "    read " << ob.read << " base=" << "ACGT-"[ob.base] << " rev=" << (int) ob.rev << " q=" << (int) ob.qual << " mapq=" << (int) ob.mapq
                      << " d5=" << ob.d5 << " d3=" << ob.d3 << " w=" << w[ob.read] << " len=" << pu.reads[ob.read].length << "\n";
+            for (const auto &in : pu.ins[x]) cerr << "    insertion read " << in.read << " seq=" << in.seq << "\n";
         }
-    }
+    };
+    debug_cols("", cseq);
 
     // machine-readable summary of the whole run (read by the benchmark collector)
     auto write_summary = [&](const string &cons_note) {
@@ -3702,11 +3864,31 @@ static void consensus_stage(Context &C, const Outcome &O) {
         kv("contamination_reads_other_role", num_na(ro.med)); kv("contamination_reads_other_role_lo95", num_na(ro.lo)); kv("contamination_reads_other_role_hi95", num_na(ro.hi));
         kv("contamination_nucleotides_other_role", num_na(rno.med)); kv("contamination_nucleotides_other_role_lo95", num_na(rno.lo)); kv("contamination_nucleotides_other_role_hi95", num_na(rno.hi));
         kv("endogenous_source_other_role", O.role_uncertain ? cont_name : string("NA"));
+        // options of the run that change the candidates or the likelihood (2026-12-14): any / modern / archaic, any / present_day, on / off
+        kv("candidates_endogenous", C.endo_restriction); kv("candidates_contaminant", C.cont_restriction);
+        kv("archaic_clade", restricted(C) && C.archaic_root >= 0 ? node_label_of(C, C.archaic_root) : string("NA"));
+        kv("fragment_length_term", o.length_term ? "on" : "off");
     };
     if (o.replicates == 0) {
         write_summary("skipped");
         logmsg("replicates = 0: consensus skipped");
         return;
+    }
+
+    // One indel layout for every read: within windows with indel evidence, the reads (and the two haplotype priors) are placed on the columns by
+    // their sequence, not by the graph path they were aligned to (see harmonize_indel_layout). Without it, reads of one sequence that took
+    // different paths put the same base on neighboring columns and the per-column calls could add a base that no read carries (rCRS 192.1,
+    // the AC repeat at 513). Done here, after every estimate: only the consensus uses the re-laid pileup.
+    {
+        string eseq = path_column_sequence(d.graph, frame, endo_name, '-'), cseq_l = path_column_sequence(d.graph, frame, cont_name, '-');
+        const IndelLayoutStats ls = harmonize_indel_layout(pu, {&eseq, &cseq_l});
+        M.endo_prior_seq = eseq;                                              // '-' and 'N' both mean no preference here ...
+        M.cont_prior = contaminant_prior_from_sequence(cseq_l, 0.02);         // ... and the gap allele here, as before
+        ostringstream ss;
+        ss << "indel layout: " << ls.windows << " windows with indel evidence, " << ls.windows_changed << " re-laid (" << ls.reads_changed << " reads), "
+           << ls.windows_split << " longer than 120 columns split at a higher evidence threshold, " << ls.windows_too_long << " longer than 120 columns left as aligned";
+        logmsg(ss.str());
+        debug_cols("re-laid ", cseq_l);
     }
 
     // independent replicates: each draws the contamination rate and the damage profile from their posteriors
@@ -3811,8 +3993,13 @@ string Ajvar::usage() const {
       << "\t--no-rpvg-k1\t\tspread search: take the anchor from the k=2 pair instead of running RPVG with k=1\n"
       << "\t--no-role-damage\t\tdo not use the terminal damage of every read to decide which genome is ancient (default: used; a small ancient fraction cannot explain a high overall damage)\n"
       << "\t--role-damage\t\tthe default, accepted for explicitness\n"
+      << "Candidate restrictions (default: every tree node can be either genome):\n"
+      << "\t--present-day-contaminant\tthe contaminant must be a present-day human node (not in the archaic clade, not an ancestor of the human/archaic split)\n"
+      << "\t--sample-species [STR]\tmodern | archaic | any (default: any): the endogenous genome must be a present-day human node / in the archaic clade\n"
+      << "\t--archaic-clade [STR]\troot node of the archaic clade (default: the MRCA of the archaic anchor genomes, Node6213 in ajvardb)\n"
       << "Model:\n"
       << "\t--modern-damage [FLOAT]\tdeamination of the modern source as a fraction of the endogenous one (default: 0.02)\n"
+      << "\t--no-length-term\tno fragment-length term in the mixture likelihood of the estimate (ablation; default: used)\n"
       << "Consensus:\n"
       << "\t--endo-prior-odds [FLOAT]\tprior odds of the placed endogenous haplotype's base against each other base (default: 3; 1 = flat)\n"
       << "\t--replicates [INT]\tindependent endogenous-genome inferences (default: 1000)\n"
@@ -3862,6 +4049,10 @@ const int Ajvar::run(int argc, char *argv[], const string &cwdProg) {
         else if (a == "--role-damage") { o.role_damage = true; }
         else if (a == "--no-role-damage") { o.role_damage = false; }
         else if (a == "--endo-prior-odds") { o.endo_prior_odds = stod(need(i)); ++i; }
+        else if (a == "--present-day-contaminant") { o.present_day_contaminant = true; }
+        else if (a == "--sample-species") { o.sample_species = need(i); ++i; }
+        else if (a == "--archaic-clade") { o.archaic_clade = need(i); ++i; }
+        else if (a == "--no-length-term") { o.length_term = false; }
         else if (a == "-v") { o.verbose = true; }
         else throw runtime_error("[ajvar] unknown option " + a + " (see 'vgan ajvar -h')");
     }
@@ -3876,6 +4067,8 @@ const int Ajvar::run(int argc, char *argv[], const string &cwdProg) {
     if (o.candidate_search != "exhaustive" && o.candidate_search != "spread" && o.candidate_search != "spread-all")
         throw runtime_error("[ajvar] --candidate-search must be exhaustive, spread or spread-all");
     if (o.spread_leaves < 2) throw runtime_error("[ajvar] --spread-leaves must be at least 2");
+    if (o.sample_species != "any" && o.sample_species != "modern" && o.sample_species != "archaic")
+        throw runtime_error("[ajvar] --sample-species must be modern, archaic or any");
 
     o.tm_dir = add_slash(o.tm_dir.empty() ? std::filesystem::weakly_canonical(cwdProg + "../share/vgan/ajvardb/").string()
                                           : std::filesystem::weakly_canonical(o.tm_dir).string());
@@ -3900,6 +4093,8 @@ const int Ajvar::run(int argc, char *argv[], const string &cwdProg) {
     auto T0 = Clock::now();
 
     setup_context(C);
+    setup_restrictions(C);
+    if (!o.length_term) logmsg("fragment-length term of the mixture likelihood switched off (--no-length-term): the estimate uses sequence and damage only");
     if (o.stop_after == Stage::Setup) return 0;
     map_reads(C);
     if (o.stop_after == Stage::Map) return 0;

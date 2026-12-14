@@ -17,6 +17,8 @@ vgan ajvar -fq1 reads.fq.gz -o sample -t 8 --candidate-search spread   # second 
 vgan ajvar -fq1 reads.fq.gz -o sample -t 8 --no-role-damage   # switch off the default use of every read's terminal damage in the role decision (the v8 behavior; see BENCHMARK.md)
 vgan ajvar -fq1 reads.fq.gz -o sample -t 8 --no-k1-model      # MCMC mode: do not run the one-source sampler model K of the k = 1 / k = 2 report
 vgan ajvar -fq1 reads.fq.gz -o sample -t 8 --seed 7             # reproducible run: the same output at any -t (see "Performance and reproducibility")
+vgan ajvar -fq1 reads.fq.gz -o sample -t 8 --present-day-contaminant --sample-species modern   # ancient modern human: no archaic genome in either role (see "Options")
+vgan ajvar -fq1 reads.fq.gz -o sample -t 8 --present-day-contaminant --sample-species archaic  # Neanderthal / Denisovan sample, present-day contaminant
 ```
 
 Default database: `share/vgan/ajvardb/` (ajvardb, the hominin mtDNA pangenome, 12 850 haplotypes; see its README). `--ajvardb DIR/` selects another.
@@ -87,7 +89,65 @@ ls ajvardb
 8. **Endogenous genome**: Schmutzi's joint endogenous/contaminant base model per alignment column — each read is endogenous with a
    probability from its deamination and length (prior counted once), the contaminant's base has an informative prior from the placed
    contaminant haplotype — repeated **1000 times**, each replicate drawing the contamination rate and the damage profile from their
-   posteriors. `conscons` merges the replicates into per-base and per-insertion posteriors.
+   posteriors. `conscons` merges the replicates into per-base and per-insertion posteriors. Before the calls, the reads are given one indel
+   layout: in every window of columns with indel evidence, each read's bases are placed on the columns according to its sequence (aligned to
+   the frame's reference there, with extra bases on the alignment's placeholder columns where there are any), not according to the graph path
+   it was mapped to (see Changes, grid_v26).
+
+## Options
+
+| option | default | meaning |
+|---|---|---|
+| `-fq1 FILE`, `-fq2 FILE`, `-i` | | FASTQ input (single-end or first mate), second mate, `-fq1` is interleaved |
+| `-g FILE` | | pre-mapped GAM from the ajvardb graph (skips mapping) |
+| `-o PREFIX` | `ajvar_out` | output prefix |
+| `-t INT` | 1 | threads |
+| `-z DIR`, `--keep-tmp` | `<prefix>_tmp` | temporary directory (removed at the end unless `--keep-tmp`) |
+| `--ajvardb DIR` (`--tm-files`), `--dbprefix STR` | `../share/vgan/ajvardb/`, `graph` | database directory and graph file prefix |
+| `--library STR` | `auto` | `double`, `single` or `auto`: deamination pattern of the library |
+| `--min-len INT` | 20 | reads shorter than this are not used |
+| `--chains`, `--iter`, `--burnin`, `--depth` | 4, 6000, 2000, 10 | MCMC placement models (chains per model, iterations, burn-in, tree depth of the search space) |
+| `--no-mcmc` | off | skip the MCMC placement models: roles, fraction and placements from the pile only |
+| `--no-k1-model` | off | MCMC mode: do not run the one-source sampler model K of the k = 1 / k = 2 report |
+| `--candidate-search STR`, `--spread-leaves INT`, `--no-rpvg-k1` | `exhaustive`, 16 | second-genome search when RPVG's pair is degenerate (see step 5) |
+| `--role-damage` / `--no-role-damage` | on | use every read's terminal damage in the role decision |
+| `--present-day-contaminant` | off | the contaminant must be a **present-day human node**: not in the archaic clade and not an ancestor of the human/archaic split (see below) |
+| `--sample-species STR` | `any` | the tree nodes allowed as the **endogenous** genome: `modern` (present-day human nodes, for anatomically modern human samples), `archaic` (the archaic clade, for Neanderthal and Denisovan samples) or `any` |
+| `--archaic-clade NODE` | MRCA of the archaic anchors | root of the archaic clade used by the two options above and by `--candidate-search spread` (ajvardb: `Node6213`) |
+| `--modern-damage FLOAT` | 0.02 | deamination of the contaminant as a fraction of the endogenous one (κ) |
+| `--no-length-term` | off | **ablation**: no fragment-length term in the mixture likelihood of the estimate (see below) |
+| `--endo-prior-odds FLOAT` | 3 | consensus: prior odds of the placed endogenous haplotype's base against each other base (1 = flat) |
+| `--replicates INT` | 1000 | consensus: independent endogenous-genome replicates (0 = no consensus) |
+| `--seed INT` | random | fixes every random choice (see "Performance and reproducibility") |
+| `--stop-after STR` | | debugging: `setup`, `map`, `rpvg`, `damage`, `models` or `consensus` |
+
+**Candidate restrictions** (`--present-day-contaminant`, `--sample-species`; opt-in, new in grid_v26). By default any tree node can be either
+genome. At low contamination this lets the most divergent lineage of the tree, the Neanderthal/Denisovan clade, take up reads that fit no human
+haplotype well: in 41 of the 67 AmtDB samples labeled detected the second genome is archaic, and in Loschbour an archaic node was even reported as
+the endogenous genome (97.4 % contamination, published 0.3 %). The two options remove such candidates. The sets are defined on the tree, not by a
+list of genomes: the archaic clade is every node at or below the most recent common ancestor of the archaic anchor genomes of the database
+(Chagyrskaya 8 `MK388903.1` and the Denisovans `MT576650.1`-`MT576653.1`; in ajvardb `Node6213`, 25 tips and 49 nodes), or below the node
+given with `--archaic-clade`. The ancestors of that node up to the root (`Node2`, `Node1` in ajvardb; the root is also the MRCA of the human
+tips) are ancestral to the human/archaic split and belong to neither set. Every other node is a present-day human node (12,799 in ajvardb). The
+restriction applies wherever a genome is chosen: RPVG's pair (a combination with no allowed role assignment is dropped; if none is left, the
+allowed haplotype of the best combination is used alone and the second genome is searched), the contaminant search (exhaustive and spread),
+the role test of every pair (a pair with one allowed role assignment gets that role; a pair with none is not tested), the placement posteriors
+of both genomes, the pooled placement alternatives, and the k = 1 genome and the partner searches of the k = 1 / k = 2 report (the row
+`k2_k1genome_contaminant` is NA when the k = 1 genome is not an allowed contaminant). When the swapped roles are not allowed, `roles_uncertain` is
+never set (the roles are given, not inferred) and no other-role estimate is reported. The MCMC sampler of the default mode is not restricted;
+its placements are diagnostics and enter the result only through the restricted pile tests. One exception: when the pile has too few reads at
+the columns where the two sources differ, the default mode reports the sampler's fraction and placements (estimate_quality weak_evidence), and
+these can lie outside the restriction; the log then has a `WARNING: candidate restriction:` line (with `--no-mcmc` the result is the flat
+fallback in the allowed roles instead). With `--candidate-search spread`, an RPVG k = 1 anchor that is allowed in neither role is replaced by
+RPVG's allowed haplotype (log line `candidate restriction: the anchor ...`). `_summary.tsv` reports the restriction used
+(`candidates_endogenous`: any / modern / archaic, `candidates_contaminant`: any / present_day, `archaic_clade`), and the log has a
+`candidate restriction:` line with the node counts. Typical use: `--present-day-contaminant --sample-species modern` for an ancient modern
+human, `--present-day-contaminant --sample-species archaic` for a Neanderthal or Denisovan.
+
+**`--no-length-term`** (ablation, new in grid_v26) removes the fragment-length densities from the read mixture
+`π·P(read | ancient)·f_e(length) + (1−π)·P(read | modern)·f_c(length)` of the pile role test (role decision, fraction, posterior) and of the
+MCMC models, and from the read responsibilities of the consensus and of the nucleotide-based estimate. The contaminant search already has no
+length term. The k = 1 / k = 2 report keeps its own length terms (it is a report, not the estimate). `_summary.tsv`: `fragment_length_term` on / off.
 
 ## Outputs (prefix = `-o`)
 
@@ -209,9 +269,29 @@ chains (one random stream per chain, derived from N and the chain index). With a
 except the run-time columns of `_models.tsv` (`precompute_s`, `mcmc_s`) and the progress lines of `_engine.log`. Without `--seed` (the default)
 the chains, the bootstrap intervals and the replicates are random, so the sampler's numbers (DIC, Rhat, sampler fraction) vary slightly from run to run.
 
+## Changes
+
+* **grid_v26 (2026-12-14), endogenous consensus only.** The consensus no longer inserts a base that no read carries after rCRS 192
+  (alignment column 193) or in the AC repeat at 513. Cause: reads with the same sequence that were mapped through different graph paths were
+  piled up with their gap on different columns, and the per-column calls combined them. The reads (and the two haplotype priors) now get one
+  layout per window of indel evidence before the calls (DESIGN.md, 2026-12-14). Contamination estimates, intervals, labels, sources and
+  placements are unchanged (identical `_summary.tsv` with the same `--seed` on 20 test runs). The consensus changes only at indels and
+  homopolymer lengths; the log line `indel layout:` reports how many windows were re-laid. The re-layout keeps every read's
+  substitutions and indel structure (a run of gaps has an opening cost), puts a read's extra bases on the alignment's placeholder columns
+  before it makes them insertions, and never inserts a base within 5 bases of a read end.
+* **grid_v26 (2026-12-14), new opt-in options.** `--present-day-contaminant`, `--sample-species modern|archaic|any`, `--archaic-clade NODE`
+  (candidate restrictions) and `--no-length-term` (ablation of the fragment-length term); see "Options" and DESIGN.md. Without them every
+  output is byte-identical to the build without the options, apart from four new `_summary.tsv` rows at the end (`candidates_endogenous`,
+  `candidates_contaminant`, `archaic_clade`, `fragment_length_term`). `--candidate-search spread` now takes its archaic leaves from the same
+  archaic clade (identical set with ajvardb).
+
 ## Notes and limitations
 
 * One contaminant haplotype is assumed (as in Schmutzi); contaminant deamination is modeled as κ × the endogenous profile.
+* Reads that fit no human haplotype well (foreign or NUMT-like reads) are absorbed by the most divergent lineage that is allowed. By default this
+  is often the archaic clade; with `--present-day-contaminant --sample-species modern` it is the deepest human lineage instead (L0 in 3 of 4
+  tested AmtDB samples). The restriction therefore does not remove such signals: a detected value of a few percent with a divergent second
+  genome stays an upper bound on present-day contamination (DESIGN.md, candidate restrictions).
 * Two genomes closer than ~30 differing columns (about 0.2 %) cannot be told apart from private variation of the endogenous genome: such a
   contaminant is not detectable; the result is 0 with an upper limit when that limit is small, otherwise an indicative estimate flagged
   `weak_evidence` / `no_information` (see `estimate_quality`).
