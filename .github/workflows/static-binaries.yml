@@ -58,7 +58,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake meson ninja-build pkg-config bc autoconf automake libtool \
+          sudo apt-get install -y build-essential cmake meson ninja-build pkg-config bc autoconf automake libtool libtool-bin \
             protobuf-compiler libprotobuf-dev libboost-dev libboost-program-options-dev libjansson-dev libncurses-dev \
             libbz2-dev liblzma-dev libzstd-dev libssl-dev libffi-dev libbrotli-dev libfontconfig-dev libpng-dev \
             libraptor2-dev libgsl-dev zlib1g-dev libdw-dev libelf-dev libdeflate-dev nasm curl patch git \
