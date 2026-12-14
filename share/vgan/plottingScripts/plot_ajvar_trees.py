@@ -480,6 +480,12 @@ def main():
                                ("      Contaminant  ", C_CONT, True), (f"{c_desc}  (p = {c_mass:.2f})", C_TEXT, False)):
         t = fig.text(xcur, 0.922, text, fontsize=7.4, color=color, fontweight="bold" if bold else "normal", va="center")
         xcur = t.get_window_extent(rend).transformed(fig.transFigure.inverted()).x1
+    # roles uncertain (ajvar's role check): say so in the headline, with the estimate under the swapped roles
+    roles_uncertain = cont.get("roles_uncertain", ["no"])[0].startswith("yes")
+    if roles_uncertain:
+        co = cont.get("contamination_fraction_of_reads_other_role", ["nan", "nan", "nan"])
+        fig.text(0.015, 0.893, f"ROLES UNCERTAIN \u2014 with the roles swapped: contamination {100 * fnum(co[0]):.0f}% of reads "
+                 f"(95% CI {100 * fnum(co[1]):.0f}\u2013{100 * fnum(co[2]):.0f}%)", fontsize=6.6, color=C_CONT, fontweight="bold", va="center")
 
     # (B) mixture
     axM.set_title("Mixture", loc="left", fontweight="bold")
@@ -492,7 +498,7 @@ def main():
         axM.plot([1 - hi, 1 - lo], [y, y], color="white", lw=1.6, solid_capstyle="butt", zorder=3)
         axM.plot([1 - hi, 1 - hi], [y - 0.16, y + 0.16], color="white", lw=1.0, zorder=3)
         axM.plot([1 - lo, 1 - lo], [y - 0.16, y + 0.16], color="white", lw=1.0, zorder=3)
-        flag = "" if qual[nm] in ("", "detected", "not_detectable") else "  [" + qual[nm].replace("_", " ") + ": indicative only]"
+        flag = "" if qual[nm] in ("", "detected", "not_detectable") else ("  [weak evidence: roles uncertain]" if roles_uncertain else "  [" + qual[nm].replace("_", " ") + ": indicative only]")
         axM.text(0.0, y - 0.36, f"contamination {100 * m:.0f}%  (95% CI {100 * lo:.0f}\u2013{100 * hi:.0f}%){flag}", fontsize=5.8, va="top", color=C_TEXT)
         axM.text(-0.02, y, nm, ha="right", va="center", fontsize=6)
     axM.set_xlim(0, 1); axM.set_ylim(-1.1, 1.55)

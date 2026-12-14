@@ -66,6 +66,24 @@ ls ajvardb
    genomes and too narrow; also the case of default mode when the pile has no usable column and the sampler's fraction is reported) or `no_information` (no usable column in the pile: the flat prior, 50 % [2.5, 97.5]). Every run therefore returns an estimate;
    `estimate_quality_reads` / `estimate_quality_nucleotides` (in `_contamination.tsv` and `_summary.tsv`) say which of `detected`, `not_detectable`,
    `weak_evidence`, `no_information` it is.
+
+   **Role check.** When the second genome is small, the two role assignments carry almost the same sequence information and the role is decided by the
+   damage term, which can assign it backwards on real data (an implausible "endogenous" genome with >= 90 % contamination). ajvar therefore checks the
+   roles with reads whose genome is known from their sequence: reads that carry alleles of only one of the two genomes at the columns where they differ
+   (alleles that deamination could create from the other genome's base, T vs C or A vs G, and alleles within 3 bases of a read end are not used) are
+   compared for terminal deamination (5' C->T and 3' C->T or G->A, first 3 bases of each end). `role_check` is `confirmed` when P(the endogenous
+   genome's reads are more deaminated) >= 0.999 **and** P(the contaminant's rate is below a quarter of the endogenous rate) >= 0.95 (an effect size, so
+   that two damaged genomes are not "confirmed" just because the library is deep), `contradicted` when the first probability is <= 0.001, otherwise
+   `inconclusive`; `insufficient_data` with fewer than 10 deamination-informative positions in either group or no deamination in the library. The
+   **roles are uncertain** (`roles_uncertain = yes`) when the reported endogenous genome is the minority of the reads (contamination > 50 %) and the
+   check does not confirm it. In practice, at >= 90 % contamination the roles are almost always reported as uncertain: the few endogenous reads carry
+   too few deamination events. When the endogenous genome is the majority, `role_check` is reported but never changes the result; `contradicted` there
+   means that the minor genome's reads look ancient (a damaged second source; the log adds a note), not that the roles are swapped. A reverse swap (a
+   modern majority genome reported as endogenous) is not detected by the check.
+   When the roles are uncertain, both `estimate_quality` values are `weak_evidence`, the log says `ROLES UNCERTAIN`, and the estimate with the roles swapped is reported
+   (`contamination_fraction_of_{reads,nucleotides}_other_role` in `_contamination.tsv`, `contamination_{reads,nucleotides}_other_role[_lo95,_hi95]` and
+   `endogenous_source_other_role` in `_summary.tsv`; conditional on the best genome pair). A `not_detectable` result is never changed. The endogenous
+   genome (step 8) is still called for the reported endogenous genome.
 8. **Endogenous genome**: Schmutzi's joint endogenous/contaminant base model per alignment column — each read is endogenous with a
    probability from its deamination and length (prior counted once), the contaminant's base has an informative prior from the placed
    contaminant haplotype — repeated **1000 times**, each replicate drawing the contamination rate and the damage profile from their
@@ -78,9 +96,9 @@ ls ajvardb
 | `_endogenous.fa`, `_endogenous.q30.fa`, `_endogenous.q50.fa` | unfiltered consensus; bases with PHRED ≥ 30 / ≥ 50 (others N). Insertions are included when their posterior ≥ 0.5 |
 | `_endogenous_positions.tsv` | per alignment column: consensus, PHRED, P(A,C,G,T,gap), replicate agreement, position in the unfiltered FASTA |
 | `_endogenous_insertions.tsv` | per insertion: posterior over replicates |
-| `_contamination.tsv`, `_summary.tsv` | estimates (reads / nucleotides), sources, model, detection, run diagnostics (sampler fraction, Rhat, chains kept, ...) |
+| `_contamination.tsv`, `_summary.tsv` | estimates (reads / nucleotides), sources, model, detection, role check (`role_check`, `roles_uncertain`, the estimate with the roles swapped), run diagnostics (sampler fraction, Rhat, chains kept, ...) |
 | `_models.tsv` | model A vs B: log-likelihood (pile-based), weight, DIC, fractions, Rhat, chains kept |
-| `_placement.tsv`, `_placement_samples.tsv` | pile-based placement of both genomes on the whole tree (posterior mass per node); thinned posterior sample |
+| `_placement.tsv`, `_placement_samples.tsv` | pile-based placement of both genomes on the whole tree (posterior mass per node); thinned posterior sample. When the refined pair is rejected and the starting pair is kept, each role is a point mass on the reported node. (Before grid_v25 the rows were empty in that case, and were written under the wrong role when the role test made the second genome the ancient one.) |
 | `_placement_mcmc.tsv`, `_placement_mcmc_samples.tsv` | the sampler's placement (node + position along the branch), not written with `--no-mcmc` |
 | `_damage.tsv`, `_damage_overall_{5p,3p}.prof`, `_model{A,B}_{endogenous,modern}_{5p,3p}.prof` | damage counts/fits and the profiles used |
 | `_scan.tsv` | contaminant search (only if it ran): best clade representatives, their log-likelihood gain and mixture fraction |

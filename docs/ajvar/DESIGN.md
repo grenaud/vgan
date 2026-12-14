@@ -161,7 +161,7 @@ v5 (the frozen binary of the first 735-cell grid) has no such prior; contaminati
   (2) the alternating placement refinement is only accepted if it does not lower the two-genome gain (D4a1d mix 20 32x: 77.8 % -> 73.9 %, truth 71.2 %); (3) the posterior of the fraction is pooled over the endogenous (<= 6) and
   contaminant (<= 3) placement alternatives with a placement mass >= 5 % (it widens the interval when the placement is ambiguous).
 * **v8** = v7 + `estimate_quality`: every run returns an estimate. Detected contamination and "not detectable, 0 with an upper limit" are reported exactly as in v7; where v7 wrote NA with the interval [0, upper limit]
-  v8 writes the posterior median and 95 % interval of the pile fit (the sampler's fraction in default mode when the pile has no usable column, flagged `weak_evidence` although `contamination_detected` stays as in v7) and flags it `weak_evidence` (a pair of genomes was fitted, no verdict) or
+  v8 writes the posterior median and 95 % interval of the pile fit (the sampler's fraction in default mode when the pile has no usable column, flagged `weak_evidence` although `contamination_detected` stays as in v7; from 2026-12-12 it is `no` in that case, since the sampler gives no verdict) and flags it `weak_evidence` (a pair of genomes was fitted, no verdict) or
   `no_information` (no usable column: the flat prior, 50 % [2.5, 97.5]). The flag is written per basis (`estimate_quality_reads`, `estimate_quality_nucleotides`) to `_contamination.tsv` and `_summary.tsv`; `contamination_detected`
   keeps its meaning. Benchmark (726 cells): the 155 cells that were NA now carry numbers with MAE 22.0 points (87 `weak_evidence`: 15.4, median 2.6, interval too narrow, 57 % coverage; 68 `no_information`: 30.6, flat prior), the 571
   other cells are unchanged (MAE 2.3). Alternatives tried offline on the whole-tree score tables and not adopted (`BENCHMARK.md`, "Candidate-selection alternatives"): averaging over 12 random spread leaves as contaminant (biased towards
@@ -206,3 +206,36 @@ v5 (the frozen binary of the first 735-cell grid) has no such prior; contaminati
 * **Bug fixes from the other checkout applied (2026-11-09).** The commits `1518c4f`, `7474a46` and `5b7165e` of `/home/projects2/gabriel/port_vgan/vgan/vgan` (on top of `780d955` "fixed deam bug", which was already the uncommitted work in this tree) were applied as one patch (`bench/scratch/other_agent_src.patch`; the sources before it are in `bench/scratch/pre_bugfix_src/`): `precompute_GAM` edit-to-mapping indexing and per-base quality / damage positions, HKY `kappa` (`1/22` was integer division = 0),
   `k >= 3` likelihood (the guard was `size() == 2`), the tree-move proposal (symmetric random walk), `srand` once per chain, root child index, soft-clip / N / gap columns on a supported path, same per-read clamps for k = 1 and k >= 2, summary statistics over every post-burn iteration and the most visited branch as `Source`, a detail trace per chain, `-nan` damage entries read as 0, `--is-ancient` per source, `PREFIXsummary.txt`, and the soibean damage-model fixes. `ajvar` reuses the sampler and `precompute_GAM`: its `--no-mcmc` results are unchanged (72 cells identical: the 12 test cells plus 60 random cells), in default mode the final estimate is unchanged (`chagyrskaya8_mix_25_c2`: 64.075 % of reads) and only the sampler diagnostics move (model log-likelihoods a few units, same preferred model). Patched build: `bench/scratch/grid_v11/bin/vgan`, md5 `5b0812a06387`; the plotting script of the other checkout is a different, new script and was not copied.
   Tests of the patched build (2026-11-10): `ajvar --no-mcmc` on 72 cells (12 chosen + 60 random) identical to the stored results; `ajvar` default mode on `chagyrskaya8_mix_25_c2` same final estimate; `trailmix` k = 1, 2, 3 and `k = 3 --is-ancient 1,0,0` with a `-nan` damage profile (warning printed, run completes, `summary.txt` written); `soibean` on `test/input_files/soibean/k1.fq.gz` (`--dbprefix Ursidae`) finishes and names the same source as the pre-patch build (branch position 0.9956 vs 0.9854, tighter variance).
+
+## Role check (2026-12-12)
+
+v18 on 195 Emp_mt_genomes: 36 samples at >= 90 % contamination, 32 of them with published values < 50 % (median 1 %): the roles are reversed. With a
+small second genome the two role assignments carry the same sequence information; the damage term of the role test decides, and it can prefer a small,
+heavily damaged "ancient" group because it gives each source one damage rate while per-molecule damage is overdispersed (it reversed a correct
+sequence-based role in 17 of the 36, and corrected a wrong one in 49 other samples; `bench/results/v18_report/REPORT.md`, addendum). Decision (user,
+2026-12-12): keep the estimate but report it as `weak_evidence`, clearly flagged, with the estimate under the other role. The flag comes from an
+independent check on reads whose genome is known from their sequence (`role_damage_check`, see README step 7); it never changes a `not_detectable` result.
+
+Thresholds (2026-12-13, v22 run of all 931 benchmark jobs with the first rule, `bench/results/v22_report/`; the state is a function of the per-group
+counts in `_summary.tsv`, so other rules were evaluated offline, and an adversarial review recomputed every number).
+- First rule: confirmed at P >= 0.95 with >= 30 events per group; uncertain also when `contradicted` with a detected result. It flagged 31 of the 36
+  swaps, 144 of 663 correct simulation cells (all with a minority endogenous genome, insufficient_data) and 7 Emp samples through the `contradicted`
+  path: 6 with the published haplogroup as endogenous genome (DA160, KK1, AH4, I0100, N31, Ust'-Ishim) and MA1 (haplogroup unknown). In all 7 ajvar
+  reports 0.3-4 %, the minor genome is archaic and its reads are more deaminated than the majority's (1.6x in damaged libraries, 4-19x in low-damage
+  ones): a damaged minor component, not a role swap; the swapped estimate (95-99.6 %) is far from every published value (0.07-27 %).
+- Final rule: confirmed when P(endogenous rate > contaminant rate) >= 0.999 and P(contaminant rate < 0.25 x endogenous rate) >= 0.95, with >= 10
+  events per group; uncertain only when the endogenous genome is the minority and the check does not confirm it. `contradicted` with a majority
+  endogenous genome is reported with a log note. On v22 the effect-size condition changes no flag; it keeps swaps where both genomes are damaged
+  (DA162, DA28: contaminant groups 8-10 % deaminated) from being confirmed in deeper libraries (P alone would reach 0.9998 at twice the reads).
+  Ratio of the contaminant's to the endogenous rate: real modern contamination in the ladder samples 0.02-0.12; tested swaps >= 0.21 except Loschbour (0.11).
+- Final rule on v22: 35 of the 36 swaps flagged (missed: Loschbour, minor genome archaic and clearly more deaminated, 21/147 vs 153/10069; only the
+  implausible archaic endogenous genome identifies it); 0 of 115 correct Emp calls; 7 of 42 Emp samples of unknown role correctness (all reported
+  >= 67 %); 0 of 10 known-contamination runs; 114 of 663 correct simulation cells (48 % of the 239 correct cells with a minority endogenous genome:
+  26/28 at 1 % endogenous, 21/29 at 5 %, 9-14 of ~30 at 10-35 %; even at 32x most 1-5 % cells stay flagged because library damage is not detected).
+- Caveats: the thresholds were chosen on the same swaps. Only 12 of the 36 swaps had >= 10 events in both groups (24 are flagged as
+  insufficient_data, i.e. without a test), so the tested result is 11 of 12, with the P threshold just above three swaps at 0.995-0.998; Aes13 is
+  excluded only by the 10-event floor. The flags are zero by construction on the correct Emp calls (none has a minority endogenous genome), and on real
+  data no correct minority-endogenous call was ever confirmed (the only confirmed one, Loschbour, is a swap): on real data the rule behaves as
+  "minority endogenous means uncertain". A reverse swap (modern majority reported as endogenous) is not detected and has no test case; runs without a
+  two-genome fit (`not_tested`) are never flagged, even simulations at 98-100 % contamination reported at ~5 % (there only `no_information` warns).
+

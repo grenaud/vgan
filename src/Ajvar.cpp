@@ -733,6 +733,15 @@ struct Outcome {
     string pile_g1, pile_g2;               // the two genomes compared (names), genome 1 = RPVG / model-A source 1
     vector<pair<int, double>> post_anc, post_mod;   // pile-based placement posteriors (tree node, mass), best first: endogenous / contaminant genome
     KReport kr;                            // k = 1 / k = 2 likelihood report (reporting only)
+    // role check (role_damage_check): the roles are uncertain when the reported endogenous genome is the minority of the reads and the check does not
+    // confirm it; the estimate is then reported as weak_evidence, with the estimate under the other role next to it
+    string role_check = "not_tested";
+    size_t rc_reads_anc = 0, rc_reads_mod = 0;
+    long rc_ev_anc = 0, rc_hit_anc = 0, rc_ev_mod = 0, rc_hit_mod = 0;
+    double rc_prob = NAN, rc_prob_ratio = NAN;
+    bool role_uncertain = false;
+    vector<double> other_draws;            // other role: posterior draws (sorted) of the ancient (= the reported contaminant) genome's fraction of the reads
+    double other_len_e = 0, other_len_c = 0;
 };
 
 static void reset_damage(Damage &dm) {
@@ -1742,6 +1751,8 @@ struct PileFit {
     // a real second genome shows its alleles at many columns spread over the molecule.
     size_t minor_reads = 0, minor_cols = 0, minor_windows = 0;
     std::string seq1, seq2;                // the per-column sequences of genome 1 / genome 2 used by the final fit (after the majority correction round)
+    MixFit fit_other;                      // the other role (the other genome ancient): its sequence + length fit and per-read terms, for the
+    vector<double> le_other, lc_other;     //   alternative estimate reported when the roles are uncertain (see role_damage_check)
 };
 
 // threads < 0: C.opt.threads. logbuf: the log line of the role test is appended there instead of written (several role tests in parallel keep their log order).
@@ -1864,8 +1875,84 @@ static PileFit pile_role_test(Context &C, int node1, int node2, int threads = -1
     }
     R.draws = mixture_posterior_draws(fe, fc, len, R.fit, 4000, T);
     std::sort(R.draws.begin(), R.draws.end());
+    R.fit_other = R.role == 1 ? f2 : f1;
+    R.le_other = R.role == 1 ? lc2 : le1; R.lc_other = R.role == 1 ? le2 : lc1;
     R.ok = true;
     return R;
+}
+
+// Role check (2026-12-12). When the second genome is small, "X ancient + Y modern" and "Y ancient + X modern" carry almost the same sequence information,
+// and the role is decided by the damage term of pile_role_test, which gives each source ONE damage rate. Real libraries have overdispersed per-molecule
+// damage, so splitting off a small, heavily damaged group and calling it "ancient" can fit better than the truth (36 of 195 Emp_mt_genomes samples
+// reported >= 90 % contamination with an implausible endogenous genome; bench/results/v18_report/REPORT.md, addendum). This check uses only reads whose
+// genome is known from their sequence: reads that carry alleles of only the ancient genome vs reads that carry alleles of only the modern genome at the
+// columns where the two differ (an allele that damage could have produced from the other genome's base, T vs C or A vs G, is not counted), and compares
+// their terminal deamination (5' C->T and 3' C->T (single-stranded) or G->A (double-stranded), first 3 positions of each end, template = the graph base).
+// prob = P(deamination rate of the ancient genome's reads > that of the modern genome's reads), Beta(1, 1) priors. Alleles within 3 bases of a read end
+// are not used to classify the read (they would overlap the deamination events counted). A verdict needs >= ROLE_CHECK_MIN_EVENTS events in each group
+// and detected deamination in the library; otherwise the state is insufficient_data.
+// Thresholds (2026-12-13, bench/results/v22_report): of the 36 Emp role swaps, 35 are not confirmed at prob >= 0.999 with >= 10 events (31 at the
+// first rule, 0.95 with >= 30 events); the swaps DA162 / DA28 reach 0.995-0.997 because both groups are deaminated. prob alone is a significance test
+// and approaches 1 with depth whenever the ancient group is even slightly more deaminated, so "confirmed" also needs an effect size:
+// prob_ratio = P(rate_mod < ROLE_CHECK_RATIO * rate_anc) >= ROLE_CHECK_RATIO_PROB (real modern contamination in the ladder samples: ratio 0.02-0.12;
+// the tested swaps: >= 0.21 except Loschbour 0.11). Same flags on the v22 data; DA162-like swaps stay unconfirmed at any depth.
+static const long ROLE_CHECK_MIN_EVENTS = 10;
+static const double ROLE_CHECK_PROB = 0.999, ROLE_CHECK_RATIO = 0.25, ROLE_CHECK_RATIO_PROB = 0.95;
+struct RoleCheck {
+    string state = "not_tested";            // confirmed (prob >= ROLE_CHECK_PROB) | contradicted (prob <= 1 - ROLE_CHECK_PROB) | inconclusive | insufficient_data | not_tested
+    size_t reads_anc = 0, reads_mod = 0;    // reads with alleles of only the ancient / only the modern genome
+    long ev_anc = 0, hit_anc = 0, ev_mod = 0, hit_mod = 0;
+    double prob = NAN, prob_ratio = NAN;   // P(rate_anc > rate_mod), P(rate_mod < ROLE_CHECK_RATIO * rate_anc)
+};
+static RoleCheck role_damage_check(Context &C, const PileFit &pf) {
+    RoleCheck K;
+    if (!pf.ok) return K;
+    Pileup &pu = ensure_pileup(C);
+    const string &sa = pf.role == 1 ? pf.seq1 : pf.seq2, &sm = pf.role == 1 ? pf.seq2 : pf.seq1;
+    const vector<char> diag = diagnostic_columns(pf.seq1, pf.seq2);
+    vector<int> na(pu.reads.size(), 0), nm(pu.reads.size(), 0);
+    auto confusable = [](char b, char other) { return (b == 'T' && other == 'C') || (b == 'A' && other == 'G'); };
+    for (int x = 0; x < pu.frame.ncols && x < (int) diag.size(); ++x) {
+        if (!diag[x]) continue;
+        for (const Obs &ob : pu.cols[x]) {
+            if (ob.base == 4 || ob.d5 < 3 || ob.d3 < 3) continue;             // terminal bases: counted as deamination events below
+            const char b = "ACGT"[ob.rev ? 3 - ob.base : ob.base];            // column-forward base
+            if (b == sa[x] && !confusable(b, sm[x])) ++na[ob.read];
+            else if (b == sm[x] && !confusable(b, sa[x])) ++nm[ob.read];
+        }
+    }
+    const bool single = C.damage.library == "single";
+    const int DMAX = 3;
+    for (size_t j = 0; j < pu.reads.size(); ++j) {
+        const bool a = na[j] > 0 && nm[j] == 0, m = nm[j] > 0 && na[j] == 0;
+        if (!a && !m) continue;
+        const ReadInfo &r = pu.reads[j];
+        long ev = 0, hit = 0;
+        for (const auto &e : r.ev5c) if (e[0] < DMAX) { ++ev; hit += e[1] ? 1 : 0; }
+        for (const auto &e : (single ? r.ev3c : r.ev3g)) if (e[0] < DMAX) { ++ev; hit += e[1] ? 1 : 0; }
+        if (a) { ++K.reads_anc; K.ev_anc += ev; K.hit_anc += hit; } else { ++K.reads_mod; K.ev_mod += ev; K.hit_mod += hit; }
+    }
+    // P(rate_anc > rate_mod) with Beta(1 + hits, 1 + misses) posteriors, on a grid
+    const int G = 4000;
+    auto logpdf = [](double x, long k, long n) { return std::lgamma(n + 2.0) - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0) + k * std::log(x) + (n - k) * std::log1p(-x); };
+    double cdf_m = 0, p = 0, za = 0, zm = 0;
+    vector<double> fa(G), fm(G);
+    double ma = -1e300, mm = -1e300;
+    for (int g = 0; g < G; ++g) { const double x = (g + 0.5) / G; fa[g] = logpdf(x, K.hit_anc, K.ev_anc); fm[g] = logpdf(x, K.hit_mod, K.ev_mod); ma = std::max(ma, fa[g]); mm = std::max(mm, fm[g]); }
+    for (int g = 0; g < G; ++g) { fa[g] = std::exp(fa[g] - ma); fm[g] = std::exp(fm[g] - mm); za += fa[g]; zm += fm[g]; }
+    vector<double> cum(G + 1, 0.0);                                         // cum[g] = P(rate_mod < g / G)
+    for (int g = 0; g < G; ++g) { const double fmg = fm[g] / zm; p += fa[g] / za * (cdf_m + 0.5 * fmg); cdf_m += fmg; cum[g + 1] = cdf_m; }
+    K.prob = p;
+    double pr = 0;                                                          // P(rate_mod < ROLE_CHECK_RATIO * rate_anc)
+    for (int g = 0; g < G; ++g) {
+        const double y = ROLE_CHECK_RATIO * (g + 0.5);                      // in grid units
+        const int k = std::min(G - 1, (int) y);
+        pr += fa[g] / za * (cum[k] + (y - k) * (cum[k + 1] - cum[k]));
+    }
+    K.prob_ratio = pr;
+    if (!C.damage.detected || K.ev_anc < ROLE_CHECK_MIN_EVENTS || K.ev_mod < ROLE_CHECK_MIN_EVENTS) K.state = "insufficient_data";
+    else K.state = (p >= ROLE_CHECK_PROB && pr >= ROLE_CHECK_RATIO_PROB) ? "confirmed" : (p <= 1 - ROLE_CHECK_PROB ? "contradicted" : "inconclusive");
+    return K;
 }
 
 // ------------------------------------------------------------------------------------------------ k = 1 / k = 2 likelihood report
@@ -3157,7 +3244,42 @@ static Outcome run_models(Context &C) {
                     cd << "col " << x + 1 << " anc=" << sa[x] << " mod=" << sm[x] << " read=" << (ob.base == 4 ? '-' : "ACGT"[ob.rev ? 3 - ob.base : ob.base]) << " d5=" << ob.d5 << " d3=" << ob.d3 << " q=" << (int) ob.qual << "\n";
             }
         }
+        // The posteriors were computed for the starting roles (first genome of the pair ancient). When the role test made the second genome the ancient one,
+        // they belong to the other role. When the refinement was rejected (posteriors cleared) the reported pair is written as a point mass, as for a flat pile.
+        if (pf.role != 1) std::swap(post_anc, post_mod);
+        if (post_anc.empty() || post_mod.empty()) { post_anc = {{anc, 1.0}}; post_mod = {{mod, 1.0}}; }
         O.post_anc = post_anc; O.post_mod = post_mod;
+        {   // role check: deamination of the reads that carry only the ancient genome's alleles vs only the modern genome's alleles
+            const RoleCheck K = role_damage_check(C, pf);
+            O.role_check = K.state; O.rc_reads_anc = K.reads_anc; O.rc_reads_mod = K.reads_mod;
+            O.rc_ev_anc = K.ev_anc; O.rc_hit_anc = K.hit_anc; O.rc_ev_mod = K.ev_mod; O.rc_hit_mod = K.hit_mod; O.rc_prob = K.prob; O.rc_prob_ratio = K.prob_ratio;
+            const bool endo_minority = O.best.pi_median < 0.5;
+            // uncertain: the genome reported as endogenous is the minority of the reads and the check does not confirm that it is the ancient one.
+            // When the endogenous genome is the majority, the state is reported but never changes the result: in the Emp data "contradicted" with a
+            // majority endogenous genome occurred in 7 samples (6 with the published haplogroup as endogenous genome, e.g. Ust'-Ishim, KK1; ajvar
+            // 0.3-4 %), always with an archaic minor genome whose reads are more deaminated than the majority's: a damaged minor component, not a role
+            // swap (the swapped estimate, 95-99.6 %, is far from every published value). A reverse swap (modern majority called endogenous) would look
+            // the same and is not detected; no test case for one exists (bench/results/v22_report).
+            O.role_uncertain = endo_minority && K.state != "confirmed";
+            if (O.role_uncertain && !pf.le_other.empty()) {
+                O.other_draws = mixture_posterior_draws(pf.le_other, pf.lc_other, pf.len, pf.fit_other, 4000, std::max(1, (int) C.opt.threads));
+                std::sort(O.other_draws.begin(), O.other_draws.end());
+                O.other_len_e = pf.fit_other.mean_len_e; O.other_len_c = pf.fit_other.mean_len_c;
+            }
+            ostringstream os;
+            os << "role check (deamination, first " << 3 << " bases of each end, of reads carrying only one genome's alleles): endogenous " << node_label_of(C, anc) << " "
+               << K.reads_anc << " reads, " << K.hit_anc << "/" << K.ev_anc << " deaminated; contaminant " << node_label_of(C, mod) << " " << K.reads_mod << " reads, "
+               << K.hit_mod << "/" << K.ev_mod << "; P(endogenous reads more deaminated) = " << setprecision(3) << K.prob << ", P(contaminant rate < " << ROLE_CHECK_RATIO << " x endogenous rate) = " << K.prob_ratio << ": " << K.state;
+            logmsg(os.str());
+            if (!endo_minority && K.state == "contradicted")
+                logmsg("note: the reads carrying only the contaminant genome's alleles are MORE deaminated than the endogenous genome's: the minor genome's reads look "
+                       "ancient (e.g. a damaged second source), so the contamination estimate may include ancient DNA. The roles are not changed.");
+            if (O.role_uncertain)
+                logmsg(string("WARNING: ROLES UNCERTAIN: ") + (K.state == "contradicted" ? "the genome reported as endogenous is the minority of the reads and the reads of the genome reported as contaminant are MORE deaminated"
+                       : (K.state == "inconclusive" ? "the genome reported as endogenous is the minority of the reads and the deamination of the two genomes' reads does not confirm that it is the ancient one"
+                       : "the genome reported as endogenous is the minority of the reads and there are too few deamination events (or no deamination) to confirm that it is the ancient one"))
+                       + ". The estimate is reported as weak_evidence; the estimate with the roles swapped is reported as contamination_*_other_role.");
+        }
         O.delta_loglik = std::fabs(pf.ll1 - pf.ll2);
         w_best = 1.0 / (1.0 + std::exp(-std::min(700.0, O.delta_loglik)));
     } else {
@@ -3177,6 +3299,7 @@ static Outcome run_models(Context &C) {
             O.pile = true;                                                  // the (empty) pile-based tables are the primary outputs
         } else {
             O.sampler_only = true;                                          // the sampler's fraction is the estimate; no pile-based verdict on the contamination
+            O.detected = false;                                             // so no contamination call (was left at its default true: contamination_detected = yes)
         }
     }
     O.weight = w_best;
@@ -3459,13 +3582,27 @@ static void consensus_stage(Context &C, const Outcome &O) {
     //   no_information  the pile has no usable column: the posterior is the flat prior (50 % [2.5, 97.5]); the estimate carries no information
     struct Rep { double med, lo, hi; const char *quality; };
     auto rep = [&](const vector<double> &v) -> Rep {
-        if (O.detected) return Rep{quantile_sorted(v, 0.5), quantile_sorted(v, 0.025), quantile_sorted(v, 0.975), O.sampler_only ? "weak_evidence" : "detected"};
+        // sampler only (no pile verdict): the sampler's median and 95 % interval, weak_evidence
+        if (O.sampler_only) return Rep{quantile_sorted(v, 0.5), quantile_sorted(v, 0.025), quantile_sorted(v, 0.975), "weak_evidence"};
+        // roles uncertain (role check): the estimate depends on which genome is the ancient one, so no verdict either
+        if (O.role_uncertain) return Rep{quantile_sorted(v, 0.5), quantile_sorted(v, 0.025), quantile_sorted(v, 0.975), "weak_evidence"};
+        if (O.detected) return Rep{quantile_sorted(v, 0.5), quantile_sorted(v, 0.025), quantile_sorted(v, 0.975), "detected"};
         const double up = quantile_sorted(v, 0.95);
         // a single genome without deamination is as likely to be a modern sample (or a UDG-treated ancient one): no verdict on the contamination then
         if (up <= 0.2 && C.damage.detected) return Rep{0.0, 0.0, up, "not_detectable"};
         return Rep{quantile_sorted(v, 0.5), quantile_sorted(v, 0.025), quantile_sorted(v, 0.975), O.flat_pile ? "no_information" : "weak_evidence"};
     };
     const Rep rr = rep(cread), rn = rep(cnuc);
+    // the estimate with the roles swapped (only when the roles are uncertain): the reported contaminant genome is then the ancient one
+    Rep ro{NAN, NAN, NAN, "NA"}, rno{NAN, NAN, NAN, "NA"};
+    if (O.role_uncertain && !O.other_draws.empty()) {
+        vector<double> oread, onuc;
+        const double Leo = O.other_len_e, Lco = O.other_len_c;
+        for (double pi : O.other_draws) { const double c = 1.0 - pi; oread.push_back(c); onuc.push_back(Leo > 0 && Lco > 0 ? c * Lco / (c * Lco + (1 - c) * Leo) : c); }
+        sort(oread.begin(), oread.end()); sort(onuc.begin(), onuc.end());
+        ro = Rep{quantile_sorted(oread, 0.5), quantile_sorted(oread, 0.025), quantile_sorted(oread, 0.975), "weak_evidence"};
+        rno = Rep{quantile_sorted(onuc, 0.5), quantile_sorted(onuc, 0.025), quantile_sorted(onuc, 0.975), "weak_evidence"};
+    }
     {
         ofstream f(o.out + "_contamination.tsv");
         f << "quantity\testimate\tlo95\thi95\n" << setprecision(5);
@@ -3477,14 +3614,24 @@ static void consensus_stage(Context &C, const Outcome &O) {
         f << "endogenous_source\t" << endo_name << "\t.\t.\n" << "contaminant_source\t" << cont_name << "\t.\t.\n";
         f << "model_preferred\t" << O.best.label << "\t.\t.\n" << "model_weight\t" << O.weight << "\t.\t.\n" << "delta_logL\t" << O.delta_loglik << "\t.\t.\n"
           << "delta_DIC\t" << O.delta_dic << "\t.\t.\n" << "source_selection\t" << (O.pile ? "pile" : "sampler") << "\t.\t.\n"
-          << "contamination_detected\t" << (O.detected ? "yes" : (string(rr.quality) == "not_detectable" ? "no (estimate 0, upper limit in hi95)" : "no (no verdict, see estimate_quality)")) << "\t.\t.\n";
+          << "contamination_detected\t" << (O.detected ? (O.role_uncertain ? "yes (two genomes are present; which one is endogenous is uncertain: see roles_uncertain)" : "yes") : (string(rr.quality) == "not_detectable" ? "no (estimate 0, upper limit in hi95)" : "no (no verdict, see estimate_quality)")) << "\t.\t.\n";
+        f << "role_check\t" << O.role_check << "\t.\t.\n";
+        f << "roles_uncertain\t" << (O.role_uncertain ? "yes (the estimate above assumes " + endo_name + " is endogenous; with " + cont_name + " endogenous see the _other_role rows, best genome pair only)" : string("no")) << "\t.\t.\n";
+        if (O.role_uncertain) {
+            f << "contamination_fraction_of_reads_other_role\t" << na(ro.med) << '\t' << na(ro.lo) << '\t' << na(ro.hi) << '\n';
+            f << "contamination_fraction_of_nucleotides_other_role\t" << na(rno.med) << '\t' << na(rno.lo) << '\t' << na(rno.hi) << '\n';
+            f << "endogenous_source_other_role\t" << cont_name << "\t.\t.\n" << "contaminant_source_other_role\t" << endo_name << "\t.\t.\n";
+        }
     }
     {
         ostringstream ss;
         auto pc = [&](double v) { ostringstream t; if (std::isfinite(v)) t << fixed << setprecision(1) << 100 * v << "%"; else t << "undetermined"; return t.str(); };
         ss << fixed << setprecision(1) << "contamination: " << pc(rr.med) << " of reads [" << 100 * rr.lo << "," << 100 * rr.hi << "], " << pc(rn.med) << " of nucleotides [" << 100 * rn.lo << ","
-           << 100 * rn.hi << "]" << (O.detected ? "" : (string(rr.quality) == "not_detectable" ? "  (not detectable: one-sided upper limit)" : "  (" + string(rr.quality) + ": no contamination verdict, indicative only)"))
+           << 100 * rn.hi << "]" << (O.role_uncertain ? "  (weak_evidence: ROLES UNCERTAIN, see the next line)" : O.detected ? "" : (string(rr.quality) == "not_detectable" ? "  (not detectable: one-sided upper limit)" : "  (" + string(rr.quality) + ": no contamination verdict, indicative only)"))
            << "  (endogenous " << endo_name << ", contaminant " << cont_name << ")";
+        if (O.role_uncertain)
+            ss << "\n[ajvar] ROLES UNCERTAIN (role check " << O.role_check << ", P(endogenous reads more deaminated) = " << setprecision(3) << O.rc_prob << setprecision(1) << "): if " << cont_name << " is the endogenous genome instead, contamination is " << pc(ro.med) << " of reads ["
+               << 100 * ro.lo << "," << 100 * ro.hi << "], " << pc(rno.med) << " of nucleotides [" << 100 * rno.lo << "," << 100 * rno.hi << "]";
         logmsg(ss.str());
     }
 
@@ -3547,6 +3694,14 @@ static void consensus_stage(Context &C, const Outcome &O) {
         kv("logL_lencond_k2_k1genome_ancient", ll12(K.lc_a)); kv("logL_lencond_k2_k1genome_contaminant", ll12(K.lc_b));
         kv("logL_lencond_ajvar_pair_genome1_ancient", ll12(K.lc_pair1)); kv("logL_lencond_ajvar_pair_genome2_ancient", ll12(K.lc_pair2));
         kv("length_slope_b_k2_same_genome", num_na(K.b_same));
+        // role check (role_damage_check); appended after the existing keys
+        kv("role_check", O.role_check); kv("role_check_prob", num_na(O.rc_prob)); kv("role_check_prob_ratio", num_na(O.rc_prob_ratio));
+        kv("role_check_reads_endogenous", to_string(O.rc_reads_anc)); kv("role_check_deaminated_endogenous", to_string(O.rc_hit_anc) + "/" + to_string(O.rc_ev_anc));
+        kv("role_check_reads_contaminant", to_string(O.rc_reads_mod)); kv("role_check_deaminated_contaminant", to_string(O.rc_hit_mod) + "/" + to_string(O.rc_ev_mod));
+        kv("roles_uncertain", O.role_uncertain ? "yes" : "no");
+        kv("contamination_reads_other_role", num_na(ro.med)); kv("contamination_reads_other_role_lo95", num_na(ro.lo)); kv("contamination_reads_other_role_hi95", num_na(ro.hi));
+        kv("contamination_nucleotides_other_role", num_na(rno.med)); kv("contamination_nucleotides_other_role_lo95", num_na(rno.lo)); kv("contamination_nucleotides_other_role_hi95", num_na(rno.hi));
+        kv("endogenous_source_other_role", O.role_uncertain ? cont_name : string("NA"));
     };
     if (o.replicates == 0) {
         write_summary("skipped");
