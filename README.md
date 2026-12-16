@@ -1022,7 +1022,7 @@ BibTeX:
   volume    = {19},
   number    = {6},
   pages     = {e1011148},
-  publisher = {Public Library of Science},
+  publisher = {{Public Library of Science}},
   doi       = {10.1371/journal.pcbi.1011148},
   url       = {https://doi.org/10.1371/journal.pcbi.1011148}
 }
@@ -1035,7 +1035,7 @@ BibTeX:
   volume    = {14},
   number    = {11},
   pages     = {2717--2727},
-  publisher = {Wiley},
+  publisher = {{Wiley}},
   doi       = {10.1111/2041-210X.14214},
   url       = {https://doi.org/10.1111/2041-210X.14214}
 }
@@ -1048,7 +1048,7 @@ BibTeX:
   volume    = {41},
   number    = {10},
   pages     = {msae203},
-  publisher = {Oxford University Press},
+  publisher = {{Oxford University Press}},
   doi       = {10.1093/molbev/msae203},
   url       = {https://doi.org/10.1093/molbev/msae203}
 }
@@ -1070,7 +1070,7 @@ BibTeX:
   volume    = {7},
   number    = {4},
   pages     = {lqaf170},
-  publisher = {Oxford University Press},
+  publisher = {{Oxford University Press}},
   doi       = {10.1093/nargab/lqaf170},
   url       = {https://doi.org/10.1093/nargab/lqaf170}
 }
